@@ -1,0 +1,508 @@
+# Default token pricing for the C3 tokenomics BFF.
+#
+# Scope:
+# - Standard list rates for common token-priced models from direct providers.
+# - Multimodal models use the standard text-token rate where published.
+#
+# Exclusions:
+# - batch, flex, priority, and regional uplifts
+# - cache-hit/cache-write pricing
+# - prompt-length tiering
+# - image/audio modality pricing when it differs from text
+# - per-call tool fees and custom contract pricing
+#
+# Operators can extend or override these defaults with
+# DEFENSECLAW_TOKENOMICS_PRICING_FILE.
+
+currency: USD
+source: embedded_default
+
+groups:
+  - input_per_1m: 1.75
+    output_per_1m: 14.00
+    aliases:
+      - gpt-5.2
+      - openai/gpt-5.2
+      - azure/gpt-5.2
+      - gpt-5.2-chat-latest
+      - openai/gpt-5.2-chat-latest
+      - azure/gpt-5.2-chat-latest
+      - gpt-5.2-codex
+      - openai/gpt-5.2-codex
+      - azure/gpt-5.2-codex
+
+  - input_per_1m: 1.25
+    output_per_1m: 10.00
+    aliases:
+      - gpt-5.1
+      - openai/gpt-5.1
+      - azure/gpt-5.1
+      - gpt-5
+      - openai/gpt-5
+      - azure/gpt-5
+      - gpt-5.1-chat-latest
+      - openai/gpt-5.1-chat-latest
+      - azure/gpt-5.1-chat-latest
+      - gpt-5-chat-latest
+      - openai/gpt-5-chat-latest
+      - azure/gpt-5-chat-latest
+      - gpt-5.1-codex-max
+      - openai/gpt-5.1-codex-max
+      - azure/gpt-5.1-codex-max
+      - gpt-5.1-codex
+      - openai/gpt-5.1-codex
+      - azure/gpt-5.1-codex
+      - gpt-5-codex
+      - openai/gpt-5-codex
+      - azure/gpt-5-codex
+      - gpt-5-search-api
+      - openai/gpt-5-search-api
+      - azure/gpt-5-search-api
+
+  - input_per_1m: 0.25
+    output_per_1m: 2.00
+    aliases:
+      - gpt-5-mini
+      - openai/gpt-5-mini
+      - azure/gpt-5-mini
+      - gpt-5.1-codex-mini
+      - openai/gpt-5.1-codex-mini
+      - azure/gpt-5.1-codex-mini
+
+  - input_per_1m: 0.05
+    output_per_1m: 0.40
+    aliases:
+      - gpt-5-nano
+      - openai/gpt-5-nano
+      - azure/gpt-5-nano
+
+  - input_per_1m: 21.00
+    output_per_1m: 168.00
+    aliases:
+      - gpt-5.2-pro
+      - openai/gpt-5.2-pro
+      - azure/gpt-5.2-pro
+
+  - input_per_1m: 15.00
+    output_per_1m: 120.00
+    aliases:
+      - gpt-5-pro
+      - openai/gpt-5-pro
+      - azure/gpt-5-pro
+
+  - input_per_1m: 2.00
+    output_per_1m: 8.00
+    aliases:
+      - gpt-4.1
+      - openai/gpt-4.1
+      - azure/gpt-4.1
+      - o3
+      - openai/o3
+      - azure/o3
+      - o4-mini-deep-research
+      - openai/o4-mini-deep-research
+      - azure/o4-mini-deep-research
+
+  - input_per_1m: 0.40
+    output_per_1m: 1.60
+    aliases:
+      - gpt-4.1-mini
+      - openai/gpt-4.1-mini
+      - azure/gpt-4.1-mini
+
+  - input_per_1m: 0.10
+    output_per_1m: 0.40
+    aliases:
+      - gpt-4.1-nano
+      - openai/gpt-4.1-nano
+      - azure/gpt-4.1-nano
+
+  - input_per_1m: 2.50
+    output_per_1m: 10.00
+    aliases:
+      - gpt-4o
+      - openai/gpt-4o
+      - azure/gpt-4o
+      - gpt-4o-search-preview
+      - openai/gpt-4o-search-preview
+      - azure/gpt-4o-search-preview
+
+  - input_per_1m: 5.00
+    output_per_1m: 15.00
+    aliases:
+      - gpt-4o-2024-05-13
+      - openai/gpt-4o-2024-05-13
+      - azure/gpt-4o-2024-05-13
+      - chatgpt-4o-latest
+      - openai/chatgpt-4o-latest
+      - azure/chatgpt-4o-latest
+
+  - input_per_1m: 0.15
+    output_per_1m: 0.60
+    aliases:
+      - gpt-4o-mini
+      - openai/gpt-4o-mini
+      - azure/gpt-4o-mini
+      - gpt-4o-mini-search-preview
+      - openai/gpt-4o-mini-search-preview
+      - azure/gpt-4o-mini-search-preview
+
+  - input_per_1m: 1.10
+    output_per_1m: 4.40
+    aliases:
+      - o3-mini
+      - openai/o3-mini
+      - azure/o3-mini
+      - o4-mini
+      - openai/o4-mini
+      - azure/o4-mini
+      - o1-mini
+      - openai/o1-mini
+      - azure/o1-mini
+
+  - input_per_1m: 15.00
+    output_per_1m: 60.00
+    aliases:
+      - o1
+      - openai/o1
+      - azure/o1
+
+  - input_per_1m: 150.00
+    output_per_1m: 600.00
+    aliases:
+      - o1-pro
+      - openai/o1-pro
+      - azure/o1-pro
+
+  - input_per_1m: 20.00
+    output_per_1m: 80.00
+    aliases:
+      - o3-pro
+      - openai/o3-pro
+      - azure/o3-pro
+
+  - input_per_1m: 10.00
+    output_per_1m: 40.00
+    aliases:
+      - o3-deep-research
+      - openai/o3-deep-research
+      - azure/o3-deep-research
+
+  - input_per_1m: 1.50
+    output_per_1m: 6.00
+    aliases:
+      - codex-mini-latest
+      - openai/codex-mini-latest
+      - azure/codex-mini-latest
+
+  - input_per_1m: 3.00
+    output_per_1m: 12.00
+    aliases:
+      - computer-use-preview
+      - openai/computer-use-preview
+      - azure/computer-use-preview
+
+  - input_per_1m: 10.00
+    output_per_1m: 30.00
+    aliases:
+      - gpt-4-turbo
+      - openai/gpt-4-turbo
+      - azure/gpt-4-turbo
+      - gpt-4-turbo-2024-04-09
+      - openai/gpt-4-turbo-2024-04-09
+      - azure/gpt-4-turbo-2024-04-09
+      - gpt-4-0125-preview
+      - openai/gpt-4-0125-preview
+      - azure/gpt-4-0125-preview
+      - gpt-4-1106-preview
+      - openai/gpt-4-1106-preview
+      - azure/gpt-4-1106-preview
+      - gpt-4-1106-vision-preview
+      - openai/gpt-4-1106-vision-preview
+      - azure/gpt-4-1106-vision-preview
+
+  - input_per_1m: 30.00
+    output_per_1m: 60.00
+    aliases:
+      - gpt-4
+      - openai/gpt-4
+      - azure/gpt-4
+      - gpt-4-0613
+      - openai/gpt-4-0613
+      - azure/gpt-4-0613
+      - gpt-4-0314
+      - openai/gpt-4-0314
+      - azure/gpt-4-0314
+
+  - input_per_1m: 60.00
+    output_per_1m: 120.00
+    aliases:
+      - gpt-4-32k
+      - openai/gpt-4-32k
+      - azure/gpt-4-32k
+
+  - input_per_1m: 0.50
+    output_per_1m: 1.50
+    aliases:
+      - gpt-3.5-turbo
+      - openai/gpt-3.5-turbo
+      - azure/gpt-3.5-turbo
+      - gpt-3.5-turbo-0125
+      - openai/gpt-3.5-turbo-0125
+      - azure/gpt-3.5-turbo-0125
+
+  - input_per_1m: 1.00
+    output_per_1m: 2.00
+    aliases:
+      - gpt-3.5-turbo-1106
+      - openai/gpt-3.5-turbo-1106
+      - azure/gpt-3.5-turbo-1106
+
+  - input_per_1m: 1.50
+    output_per_1m: 2.00
+    aliases:
+      - gpt-3.5-turbo-0613
+      - openai/gpt-3.5-turbo-0613
+      - azure/gpt-3.5-turbo-0613
+      - gpt-3.5-0301
+      - openai/gpt-3.5-0301
+      - azure/gpt-3.5-0301
+      - gpt-3.5-turbo-instruct
+      - openai/gpt-3.5-turbo-instruct
+      - azure/gpt-3.5-turbo-instruct
+
+  - input_per_1m: 3.00
+    output_per_1m: 4.00
+    aliases:
+      - gpt-3.5-turbo-16k-0613
+      - openai/gpt-3.5-turbo-16k-0613
+      - azure/gpt-3.5-turbo-16k-0613
+
+  - input_per_1m: 2.00
+    output_per_1m: 2.00
+    aliases:
+      - davinci-002
+      - openai/davinci-002
+      - azure/davinci-002
+
+  - input_per_1m: 0.40
+    output_per_1m: 0.40
+    aliases:
+      - babbage-002
+      - openai/babbage-002
+      - azure/babbage-002
+
+  - input_per_1m: 5.00
+    output_per_1m: 25.00
+    aliases:
+      - claude-opus-4-7
+      - anthropic/claude-opus-4-7
+      - anthropic.claude-opus-4-7
+      - us.anthropic.claude-opus-4-7
+      - eu.anthropic.claude-opus-4-7
+      - global.anthropic.claude-opus-4-7
+      - claude-opus-4-6
+      - anthropic/claude-opus-4-6
+      - anthropic.claude-opus-4-6
+      - us.anthropic.claude-opus-4-6
+      - eu.anthropic.claude-opus-4-6
+      - global.anthropic.claude-opus-4-6
+      - claude-opus-4-5
+      - anthropic/claude-opus-4-5
+      - anthropic.claude-opus-4-5
+      - us.anthropic.claude-opus-4-5
+      - eu.anthropic.claude-opus-4-5
+      - global.anthropic.claude-opus-4-5
+
+  - input_per_1m: 15.00
+    output_per_1m: 75.00
+    aliases:
+      - claude-opus-4-1
+      - anthropic/claude-opus-4-1
+      - anthropic.claude-opus-4-1
+      - us.anthropic.claude-opus-4-1
+      - eu.anthropic.claude-opus-4-1
+      - global.anthropic.claude-opus-4-1
+      - claude-opus-4
+      - anthropic/claude-opus-4
+      - anthropic.claude-opus-4
+      - us.anthropic.claude-opus-4
+      - eu.anthropic.claude-opus-4
+      - global.anthropic.claude-opus-4
+      - claude-3-opus
+      - anthropic/claude-3-opus
+      - anthropic.claude-3-opus
+      - us.anthropic.claude-3-opus
+      - eu.anthropic.claude-3-opus
+      - global.anthropic.claude-3-opus
+
+  - input_per_1m: 3.00
+    output_per_1m: 15.00
+    aliases:
+      - claude-sonnet-4-6
+      - anthropic/claude-sonnet-4-6
+      - anthropic.claude-sonnet-4-6
+      - us.anthropic.claude-sonnet-4-6
+      - eu.anthropic.claude-sonnet-4-6
+      - global.anthropic.claude-sonnet-4-6
+      - claude-sonnet-4-5
+      - anthropic/claude-sonnet-4-5
+      - anthropic.claude-sonnet-4-5
+      - us.anthropic.claude-sonnet-4-5
+      - eu.anthropic.claude-sonnet-4-5
+      - global.anthropic.claude-sonnet-4-5
+      - claude-sonnet-4
+      - anthropic/claude-sonnet-4
+      - anthropic.claude-sonnet-4
+      - us.anthropic.claude-sonnet-4
+      - eu.anthropic.claude-sonnet-4
+      - global.anthropic.claude-sonnet-4
+      - claude-3-7-sonnet
+      - anthropic/claude-3-7-sonnet
+      - anthropic.claude-3-7-sonnet
+      - us.anthropic.claude-3-7-sonnet
+      - eu.anthropic.claude-3-7-sonnet
+      - global.anthropic.claude-3-7-sonnet
+      - claude-3-5-sonnet
+      - anthropic/claude-3-5-sonnet
+      - anthropic.claude-3-5-sonnet
+      - us.anthropic.claude-3-5-sonnet
+      - eu.anthropic.claude-3-5-sonnet
+      - global.anthropic.claude-3-5-sonnet
+
+  - input_per_1m: 1.00
+    output_per_1m: 5.00
+    aliases:
+      - claude-haiku-4-5
+      - anthropic/claude-haiku-4-5
+      - anthropic.claude-haiku-4-5
+      - us.anthropic.claude-haiku-4-5
+      - eu.anthropic.claude-haiku-4-5
+      - global.anthropic.claude-haiku-4-5
+
+  - input_per_1m: 0.80
+    output_per_1m: 4.00
+    aliases:
+      - claude-3-5-haiku
+      - anthropic/claude-3-5-haiku
+      - anthropic.claude-3-5-haiku
+      - us.anthropic.claude-3-5-haiku
+      - eu.anthropic.claude-3-5-haiku
+      - global.anthropic.claude-3-5-haiku
+
+  - input_per_1m: 0.25
+    output_per_1m: 1.25
+    aliases:
+      - claude-3-haiku
+      - anthropic/claude-3-haiku
+      - anthropic.claude-3-haiku
+      - us.anthropic.claude-3-haiku
+      - eu.anthropic.claude-3-haiku
+      - global.anthropic.claude-3-haiku
+
+  - input_per_1m: 2.00
+    output_per_1m: 12.00
+    aliases:
+      - gemini-3.1-pro-preview
+      - gemini/gemini-3.1-pro-preview
+      - google/gemini-3.1-pro-preview
+      - gemini-3.1-pro-preview-customtools
+      - gemini/gemini-3.1-pro-preview-customtools
+      - google/gemini-3.1-pro-preview-customtools
+      - gemini-3-pro-image-preview
+      - gemini/gemini-3-pro-image-preview
+      - google/gemini-3-pro-image-preview
+
+  - input_per_1m: 0.25
+    output_per_1m: 1.50
+    aliases:
+      - gemini-3.1-flash-lite
+      - gemini/gemini-3.1-flash-lite
+      - google/gemini-3.1-flash-lite
+      - gemini-3.1-flash-lite-preview
+      - gemini/gemini-3.1-flash-lite-preview
+      - google/gemini-3.1-flash-lite-preview
+
+  - input_per_1m: 0.75
+    output_per_1m: 4.50
+    aliases:
+      - gemini-3.1-flash-live-preview
+      - gemini/gemini-3.1-flash-live-preview
+      - google/gemini-3.1-flash-live-preview
+
+  - input_per_1m: 0.50
+    output_per_1m: 3.00
+    aliases:
+      - gemini-3-flash-preview
+      - gemini/gemini-3-flash-preview
+      - google/gemini-3-flash-preview
+      - gemini-3.1-flash-image-preview
+      - gemini/gemini-3.1-flash-image-preview
+      - google/gemini-3.1-flash-image-preview
+
+  - input_per_1m: 1.00
+    output_per_1m: 20.00
+    aliases:
+      - gemini-3.1-flash-tts-preview
+      - gemini/gemini-3.1-flash-tts-preview
+      - google/gemini-3.1-flash-tts-preview
+      - gemini-2.5-pro-preview-tts
+      - gemini/gemini-2.5-pro-preview-tts
+      - google/gemini-2.5-pro-preview-tts
+
+  - input_per_1m: 1.25
+    output_per_1m: 10.00
+    aliases:
+      - gemini-2.5-pro
+      - gemini/gemini-2.5-pro
+      - google/gemini-2.5-pro
+      - gemini-2.5-computer-use-preview-10-2025
+      - gemini/gemini-2.5-computer-use-preview-10-2025
+      - google/gemini-2.5-computer-use-preview-10-2025
+
+  - input_per_1m: 0.30
+    output_per_1m: 2.50
+    aliases:
+      - gemini-2.5-flash
+      - gemini/gemini-2.5-flash
+      - google/gemini-2.5-flash
+      - gemini-2.5-flash-image
+      - gemini/gemini-2.5-flash-image
+      - google/gemini-2.5-flash-image
+
+  - input_per_1m: 0.10
+    output_per_1m: 0.40
+    aliases:
+      - gemini-2.5-flash-lite
+      - gemini/gemini-2.5-flash-lite
+      - google/gemini-2.5-flash-lite
+      - gemini-2.5-flash-lite-preview
+      - gemini/gemini-2.5-flash-lite-preview
+      - google/gemini-2.5-flash-lite-preview
+      - gemini-2.5-flash-lite-preview-09-2025
+      - gemini/gemini-2.5-flash-lite-preview-09-2025
+      - google/gemini-2.5-flash-lite-preview-09-2025
+      - gemini-2.0-flash
+      - gemini/gemini-2.0-flash
+      - google/gemini-2.0-flash
+
+  - input_per_1m: 0.50
+    output_per_1m: 2.00
+    aliases:
+      - gemini-2.5-flash-native-audio-preview-12-2025
+      - gemini/gemini-2.5-flash-native-audio-preview-12-2025
+      - google/gemini-2.5-flash-native-audio-preview-12-2025
+
+  - input_per_1m: 0.075
+    output_per_1m: 0.30
+    aliases:
+      - gemini-2.0-flash-lite
+      - gemini/gemini-2.0-flash-lite
+      - google/gemini-2.0-flash-lite
+
+  - input_per_1m: 1.00
+    output_per_1m: 5.00
+    aliases:
+      - gemini-robotics-er-1.6-preview
+      - gemini/gemini-robotics-er-1.6-preview
+      - google/gemini-robotics-er-1.6-preview

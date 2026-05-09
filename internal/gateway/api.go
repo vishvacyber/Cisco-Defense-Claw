@@ -40,6 +40,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/defenseclaw/defenseclaw/internal/audit"
+	"github.com/defenseclaw/defenseclaw/internal/c3/tokenomics"
 	"github.com/defenseclaw/defenseclaw/internal/config"
 	"github.com/defenseclaw/defenseclaw/internal/enforce"
 	"github.com/defenseclaw/defenseclaw/internal/gateway/connector"
@@ -102,6 +103,7 @@ type APIServer struct {
 	llmPromptBySourceSessionTurn map[string]string
 
 	connectorRegistry *connector.Registry
+	tokenomicsQueryer tokenomics.Queryer
 }
 
 // SetOTelProvider attaches the OTel provider so guardrail events
@@ -332,6 +334,7 @@ func (a *APIServer) Run(ctx context.Context) error {
 	mux.HandleFunc("/v1/guardrail/event", a.handleGuardrailEvent)
 	mux.HandleFunc("/v1/guardrail/evaluate", a.handleGuardrailEvaluate)
 	mux.HandleFunc("/v1/guardrail/config", a.handleGuardrailConfig)
+	mux.HandleFunc("/v1/c3/agent-tokenomics/summary", a.handleC3TokenomicsSummary)
 	// /api/v1/inspect/* and /api/v1/{connector}/hook are both in the
 	// agent's critical path: every connector hook (claude-code-hook,
 	// codex-hook, cursor-hook, ...) hits one of them. Wrap them in a
@@ -1608,6 +1611,7 @@ type guardrailEventRequest struct {
 	CiscoElapsedMs float64  `json:"cisco_elapsed_ms"`
 	TokensIn       *int64   `json:"tokens_in,omitempty"`
 	TokensOut      *int64   `json:"tokens_out,omitempty"`
+	AgentName      string   `json:"agent_name,omitempty"`
 }
 
 func (a *APIServer) handleGuardrailEvent(w http.ResponseWriter, r *http.Request) {
@@ -1740,11 +1744,19 @@ func (a *APIServer) handleGuardrailEvent(w http.ResponseWriter, r *http.Request)
 			if req.TokensOut != nil {
 				tOut = *req.TokensOut
 			}
-			agentName := a.connectorName()
-			if reg := SharedAgentRegistry(); reg != nil && reg.AgentName() != "" {
-				agentName = reg.AgentName()
+			agentName := strings.TrimSpace(req.AgentName)
+			agentID := ""
+			if reg := SharedAgentRegistry(); reg != nil {
+				if agentName == "" && reg.AgentName() != "" {
+					agentName = reg.AgentName()
+				}
+				agentID = reg.AgentID()
 			}
-			a.otel.RecordLLMTokens(ctx, "chat", "defenseclaw", req.Model, agentName, SharedAgentRegistry().AgentID(), tIn, tOut)
+			if agentName == "" {
+				agentName = a.connectorName()
+			}
+			agentName = cleanAgentName(agentName)
+			a.otel.RecordLLMTokens(ctx, "chat", "defenseclaw", req.Model, agentName, agentID, tIn, tOut)
 		}
 	}
 

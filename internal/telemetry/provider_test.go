@@ -366,6 +366,23 @@ func TestExpandHeaders_NoAutoInjection(t *testing.T) {
 	}
 }
 
+func TestResolveSplunkAccessTokenUsesConfiguredOTelHeader(t *testing.T) {
+	t.Setenv("TEST_TOKEN", "abc123")
+	got := ResolveSplunkAccessToken(map[string]string{
+		"X-SF-Token": "${TEST_TOKEN}",
+	})
+	if got != "abc123" {
+		t.Fatalf("ResolveSplunkAccessToken() = %q, want abc123", got)
+	}
+}
+
+func TestResolveSplunkAccessTokenNoAutoInjection(t *testing.T) {
+	t.Setenv("SPLUNK_ACCESS_TOKEN", "should-be-ignored")
+	if got := ResolveSplunkAccessToken(map[string]string{}); got != "" {
+		t.Fatalf("ResolveSplunkAccessToken() = %q, want empty", got)
+	}
+}
+
 func TestNewProvider_StandardOTLPEnvHTTPLogs(t *testing.T) {
 	type requestInfo struct {
 		path   string

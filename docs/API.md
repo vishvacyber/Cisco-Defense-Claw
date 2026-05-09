@@ -20,6 +20,7 @@ Source: `internal/gateway/api.go`, `internal/gateway/inspect.go`
 | `/v1/guardrail/event` | POST | Receive verdict telemetry from guardrail proxy | Optional HTTP path; built-in proxy logs via `recordTelemetry()` in `proxy.go` |
 | `/v1/guardrail/evaluate` | POST | OPA policy evaluation for guardrail verdicts | Optional HTTP path; built-in proxy uses in-process OPA in `guardrail.go` |
 | `/v1/guardrail/config` | GET/PATCH | Read/update guardrail mode at runtime | No production callers |
+| `/v1/c3/agent-tokenomics/summary` | GET | C3/BFF agent token economics from Splunk SignalFlow | C3 native app or demo frontend |
 | `/enforce/block` | POST/DELETE | Add/remove block list entries | TS plugin `/block` command (`index.ts`, `enforcer.ts`, `client.ts`) |
 | `/enforce/allow` | POST | Add allow list entries | TS plugin `/allow` command (`index.ts`, `enforcer.ts`, `client.ts`) |
 | `/enforce/blocked` | GET | List all blocked entries | TS plugin `syncFromDaemon()` (`enforcer.ts`) |
@@ -53,6 +54,7 @@ Source: `internal/gateway/api.go`, `internal/gateway/inspect.go`
 - [Health & Status](#health--status)
 - [Tool Inspection](#tool-inspection)
 - [Guardrail](#guardrail)
+- [C3 Tokenomics](#c3-tokenomics)
 - [Enforcement (Block/Allow)](#enforcement-blockallow)
 - [Admission Policy](#admission-policy)
 - [Policy Domains (OPA)](#policy-domains-opa)
@@ -339,6 +341,57 @@ toggling between observe and action mode.
   "scanner_mode": "both"
 }
 ```
+
+---
+
+## C3 Tokenomics
+
+### GET /v1/c3/agent-tokenomics/summary
+
+Returns a C3/BFF JSON payload for agent-level token economics. The endpoint
+queries Splunk SignalFlow for existing
+`gen_ai.client.token.usage` telemetry and derives cost from model pricing. Live
+Splunk queries use the existing DefenseClaw OTel credential path:
+`otel.headers.X-SF-Token` with `${SPLUNK_ACCESS_TOKEN}` expansion.
+
+**Query parameters:**
+
+| Parameter | Example | Description |
+|-----------|---------|-------------|
+| `start` | `2026-05-01T00:00:00Z` | RFC3339 or Unix milliseconds |
+| `end` | `2026-05-09T00:00:00Z` | RFC3339 or Unix milliseconds |
+| `window` | `-8d` | Relative window ending at `end` or now |
+| `resolution` | `1m` | SignalFlow resolution |
+| `environment` | `production` | Filter `deployment.environment` |
+| `agent` | `incident-agent` | Filter `gen_ai.agent.name` |
+| `service` | `defenseclaw` | Filter `service.name` |
+| `realm` | `us1` | Override the Splunk realm for this request |
+
+**Response excerpt:**
+
+```json
+{
+  "schema_version": "c3.agent_tokenomics.v1",
+  "source": "splunk_o11y_signalflow",
+  "summary": {
+    "total_tokens": 16600000,
+    "input_tokens": 16500000,
+    "output_tokens": 72000,
+    "active_agents": 2,
+    "cost": {
+      "total": 144.2,
+      "input": 140,
+      "output": 4.14,
+      "currency": "USD",
+      "estimated": true,
+      "pricing_status": "priced"
+    }
+  },
+  "top_agents": []
+}
+```
+
+Configuration details are in [C3_TOKENOMICS.md](C3_TOKENOMICS.md).
 
 ---
 

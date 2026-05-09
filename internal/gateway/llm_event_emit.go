@@ -201,7 +201,7 @@ func proxyLLMEventMeta(p *GuardrailProxy, r *http.Request, req *ChatRequest, pro
 		RequestID:      requestID,
 		RunID:          env.RunID,
 		AgentID:        firstNonEmpty(env.AgentID, p.agentIDForRequest()),
-		AgentName:      firstNonEmpty(env.AgentName, p.agentNameForRequest(r.Header.Get("X-Agent-Name"))),
+		AgentName:      firstNonEmpty(env.AgentName, p.agentNameForRequest(agentNameHeaderHint(r))),
 		AgentType:      p.connectorName(),
 		UserID:         userID,
 		UserName:       userName,

@@ -4205,6 +4205,7 @@ func TestHandleGuardrailEvent_OTelMetricsRecorded(t *testing.T) {
 		ElapsedMs: 12.5,
 		TokensIn:  &tokIn,
 		TokensOut: &tokOut,
+		AgentName: "incident-agent",
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/guardrail/event", bytes.NewReader(body))
@@ -4287,7 +4288,7 @@ func TestHandleGuardrailEvent_OTelMetricsRecorded(t *testing.T) {
 	// protocol). Earlier versions of the test only asserted the
 	// token sums, so a regression that stopped plumbing agentID
 	// through RecordLLMTokens was invisible at the call-site level.
-	const wantAgentName = "openclaw"
+	const wantAgentName = "incident-agent"
 	var sawAgentName, sawAgentID bool
 	for _, dp := range tokenHist.DataPoints {
 		for _, attr := range dp.Attributes.ToSlice() {

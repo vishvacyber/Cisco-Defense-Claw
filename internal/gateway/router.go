@@ -51,6 +51,7 @@ type activeAgent struct {
 	ctx        context.Context
 	startTime  time.Time
 	sessionKey string
+	agentName  string
 }
 
 // EventRouter dispatches gateway events to the appropriate handlers and logs
@@ -123,6 +124,29 @@ func (r *EventRouter) getActiveAgentCtx() context.Context {
 		return aa.ctx
 	}
 	return context.Background()
+}
+
+func (r *EventRouter) getActiveAgent(runID, sessionKey string) (context.Context, string) {
+	r.spanMu.Lock()
+	defer r.spanMu.Unlock()
+	if runID != "" {
+		if aa, ok := r.activeAgentSpans[runID]; ok {
+			return aa.ctx, cleanAgentName(aa.agentName)
+		}
+	}
+	if sessionKey != "" {
+		for _, aa := range r.activeAgentSpans {
+			if aa.sessionKey == sessionKey {
+				return aa.ctx, cleanAgentName(aa.agentName)
+			}
+		}
+	}
+	if len(r.activeAgentSpans) == 1 {
+		for _, aa := range r.activeAgentSpans {
+			return aa.ctx, cleanAgentName(aa.agentName)
+		}
+	}
+	return context.Background(), defaultAgentName()
 }
 
 // getToolParentCtx returns the best parent context for tool/approval spans:
@@ -635,7 +659,7 @@ func (r *EventRouter) handleSessionMessage(evt EventFrame) {
 			// Count tool_use blocks in content to populate tool_calls attribute.
 			toolCallCount := countToolUseBlocks(msg.Content)
 
-			parentCtx := r.getActiveAgentCtx()
+			parentCtx, agentName := r.getActiveAgent(envelope.RunID, envelope.SessionKey)
 			now := time.Now()
 			llmCtx, span := r.otel.StartLLMSpan(
 				parentCtx,
@@ -650,8 +674,8 @@ func (r *EventRouter) handleSessionMessage(evt EventFrame) {
 				finishReasons, toolCallCount,
 				"none", "",
 				system, now,
-				r.defaultAgentName,
-				r.defaultAgentName,
+				agentName,
+				agentName,
 				SharedAgentRegistry().AgentID(),
 			)
 
@@ -1045,11 +1069,15 @@ func (r *EventRouter) handleAgentStreamEvent(se struct {
 				if conversationID == "" {
 					conversationID = se.RunID
 				}
+				agentName := r.agentNameForStream("")
+				if strings.TrimSpace(data.Name) != "" {
+					agentName = cleanAgentName(data.Name)
+				}
 				agentCtx, agentSpan := r.otel.StartAgentSpan(
 					context.Background(),
-					conversationID,           // conversation.id
-					r.agentNameForStream(""), // agent name (claw mode fallback)
-					r.agentNameForStream(""), // agent type
+					conversationID, // conversation.id
+					agentName,      // agent name
+					agentName,      // agent type
 					SharedAgentRegistry().AgentID(),
 					"", // provider filled on session.message
 				)
@@ -1059,6 +1087,7 @@ func (r *EventRouter) handleAgentStreamEvent(se struct {
 					ctx:        agentCtx,
 					startTime:  time.Now(),
 					sessionKey: se.SessionKey,
+					agentName:  agentName,
 				}
 				r.spanMu.Unlock()
 			}

@@ -36,6 +36,7 @@ DefenseClaw is the governance layer for OpenClaw and agentic AI runtimes. It sca
 | [Observability](OBSERVABILITY.md) | Audit sinks, OTLP, Splunk, Grafana, and webhooks |
 | [Observability Contract](OBSERVABILITY-CONTRACT.md) | Stable telemetry and runbook contract |
 | [OpenTelemetry](OTEL.md) | OTEL signal specification and Splunk mapping |
+| [C3 Tokenomics](C3_TOKENOMICS.md) | C3/BFF JSON endpoint for Splunk-backed agent token economics |
 | [OTEL Implementation Status](OTEL-IMPLEMENTATION-STATUS.md) | Implementation tracking notes |
 | [Splunk App](SPLUNK_APP.md) | Local Splunk app purpose, dashboards, signals, and investigation flow |
 | [TUI](TUI.md) | Dashboard usage, keybindings, and navigation |

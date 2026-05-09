@@ -622,3 +622,16 @@ func expandHeaders(headers map[string]string) map[string]string {
 	}
 	return out
 }
+
+// ResolveSplunkAccessToken extracts the Splunk O11y API token from the same
+// configured OTEL header path used by the exporter. It intentionally does not
+// auto-inject SPLUNK_ACCESS_TOKEN; config should reference that env var from
+// otel.headers.X-SF-Token when Splunk is enabled.
+func ResolveSplunkAccessToken(headers map[string]string) string {
+	for key, value := range expandHeaders(headers) {
+		if strings.EqualFold(key, "X-SF-Token") {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
