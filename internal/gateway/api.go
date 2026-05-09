@@ -20,6 +20,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,33 +37,73 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/google/uuid"
+
 	"github.com/defenseclaw/defenseclaw/internal/audit"
+	"github.com/defenseclaw/defenseclaw/internal/c3/tokenomics"
 	"github.com/defenseclaw/defenseclaw/internal/config"
 	"github.com/defenseclaw/defenseclaw/internal/enforce"
+	"github.com/defenseclaw/defenseclaw/internal/gateway/connector"
+	"github.com/defenseclaw/defenseclaw/internal/gateway/notifier"
+	"github.com/defenseclaw/defenseclaw/internal/gatewaylog"
+	"github.com/defenseclaw/defenseclaw/internal/inventory"
 	"github.com/defenseclaw/defenseclaw/internal/policy"
+	"github.com/defenseclaw/defenseclaw/internal/redaction"
 	"github.com/defenseclaw/defenseclaw/internal/scanner"
 	"github.com/defenseclaw/defenseclaw/internal/telemetry"
+	"github.com/defenseclaw/defenseclaw/internal/version"
 )
 
 // APIServer exposes a local REST API for CLI and plugin communication
 // with the running sidecar.
 type APIServer struct {
-	health     *SidecarHealth
-	client     *Client
-	store      *audit.Store
-	logger     *audit.Logger
-	addr       string
-	scannerCfg *config.Config
-	otel       *telemetry.Provider
+	health      *SidecarHealth
+	client      *Client
+	store       *audit.Store
+	logger      *audit.Logger
+	addr        string
+	scannerCfg  *config.Config
+	otel        *telemetry.Provider
+	hilt        *HILTApprovalManager
+	notifier    *notifier.Dispatcher
+	aiDiscovery *inventory.ContinuousDiscoveryService
 
 	// cfgMu protects mutable fields in scannerCfg.Guardrail (Mode,
 	// ScannerMode) which can be changed at runtime via the PATCH
 	// /v1/guardrail/config endpoint while other goroutines read them.
 	cfgMu sync.RWMutex
 
+	// otlpPathTokenMu guards otlpPathTokens — the in-memory map of
+	// per-source OTLP path tokens loaded from
+	// ${data_dir}/hooks/.otlp-<source>.token. Reads happen on every
+	// loopback OTLP request that lacks an Authorization header (i.e.
+	// the path-token branch in tokenAuth), so the map is held under
+	// an RWMutex to keep the hot path lock-free for readers.
+	//
+	// The map is populated lazily: SetOTLPPathTokens replaces the
+	// snapshot when the sidecar boots after a connector setup
+	// minted a new token; lookupOTLPPathToken treats an absent
+	// scope as "no scoped token configured" and falls through to
+	// the master-token comparison.
+	otlpPathTokenMu sync.RWMutex
+	otlpPathTokens  map[connector.OTLPPathTokenScope]string
+
 	// policyReloader, when set, is called by the /policy/reload handler
 	// to atomically refresh the shared OPA engine used by the watcher.
 	policyReloader func() error
+
+	claudeCodeMu                 sync.Mutex
+	claudeCodeLastComponentScan  time.Time
+	codexMu                      sync.Mutex
+	codexLastComponentScan       time.Time
+	rawTelemetryMu               sync.Mutex
+	rawTelemetryDedupe           *rawTelemetryDeduper
+	llmPromptMu                  sync.Mutex
+	llmPromptBySourceSession     map[string]string
+	llmPromptBySourceSessionTurn map[string]string
+
+	connectorRegistry *connector.Registry
+	tokenomicsQueryer tokenomics.Queryer
 }
 
 // SetOTelProvider attaches the OTel provider so guardrail events
@@ -71,10 +112,179 @@ func (a *APIServer) SetOTelProvider(p *telemetry.Provider) {
 	a.otel = p
 }
 
+// SetOTLPPathTokens replaces the in-memory snapshot of per-source
+// OTLP path-tokens. Called by the sidecar at boot once
+// ${data_dir}/hooks/.otlp-<source>.token files have been minted.
+//
+// Passing nil clears the table — useful for tests and for operators
+// that explicitly disable the scoped-token path. Passing a partial
+// map (a subset of OTLPPathTokenScopes()) is supported: scopes
+// missing from the map fall back to the master-token comparison in
+// tokenAuth so we do not break legacy deployments.
+func (a *APIServer) SetOTLPPathTokens(tokens map[connector.OTLPPathTokenScope]string) {
+	a.otlpPathTokenMu.Lock()
+	defer a.otlpPathTokenMu.Unlock()
+	if tokens == nil {
+		a.otlpPathTokens = nil
+		return
+	}
+	cp := make(map[connector.OTLPPathTokenScope]string, len(tokens))
+	for k, v := range tokens {
+		cp[k] = v
+	}
+	a.otlpPathTokens = cp
+}
+
+// lookupOTLPPathToken returns the per-source scoped OTLP path-token
+// for *source*, or "" when no token has been provisioned for that
+// source. *source* is the URL segment from
+// /otlp/<source>/<token>/v1/<signal>; it is matched against the
+// closed allow-list of known OTLPPathTokenScope values so an
+// attacker cannot trigger a map lookup against arbitrary scopes.
+func (a *APIServer) lookupOTLPPathToken(source string) string {
+	a.otlpPathTokenMu.RLock()
+	defer a.otlpPathTokenMu.RUnlock()
+	if a.otlpPathTokens == nil {
+		return ""
+	}
+	scope := connector.OTLPPathTokenScope(source)
+	// We deliberately do not validate scope membership here — the
+	// map only contains scopes that were already validated when
+	// SetOTLPPathTokens populated it, so an unknown source segment
+	// simply misses the map and returns "".
+	return a.otlpPathTokens[scope]
+}
+
+func (a *APIServer) SetHILTApprovalManager(m *HILTApprovalManager) {
+	a.hilt = m
+}
+
+// SetAIDiscoveryService wires the continuous AI discovery service so
+// the API can answer /v1/ai/* endpoints from a live store. Safe to
+// call with nil — endpoint handlers short-circuit on a nil service.
+func (a *APIServer) SetAIDiscoveryService(svc *inventory.ContinuousDiscoveryService) {
+	a.aiDiscovery = svc
+}
+
+// SetNotifier wires the user-session OS notifier dispatcher used by
+// the hook handlers to surface block / would-block / approval-pending
+// events. Safe to call with nil — the dispatcher's methods short-
+// circuit on nil so callers do not need to guard each emission site.
+func (a *APIServer) SetNotifier(n *notifier.Dispatcher) {
+	a.notifier = n
+}
+
+func (a *APIServer) connectorName() string {
+	if a.scannerCfg != nil {
+		if c := strings.TrimSpace(a.scannerCfg.Guardrail.Connector); c != "" {
+			return strings.ToLower(c)
+		}
+		if c := strings.TrimSpace(string(a.scannerCfg.Claw.Mode)); c != "" {
+			return strings.ToLower(c)
+		}
+	}
+	return "unknown"
+}
+
 // SetPolicyReloader registers a callback that atomically reloads the
 // shared OPA policy engine.  It is called by the /policy/reload handler.
 func (a *APIServer) SetPolicyReloader(fn func() error) {
 	a.policyReloader = fn
+}
+
+// SetConnectorRegistry attaches the connector registry so the
+// /v1/connectors endpoint can list available connectors.
+func (a *APIServer) SetConnectorRegistry(reg *connector.Registry) {
+	a.connectorRegistry = reg
+}
+
+// hookHandlers maps connector names to their gateway-side HTTP handlers.
+// connectorHookHandlerByName is the registry that lets api.go map a
+// connector name to the http.HandlerFunc that owns its hook endpoint.
+// Plan C1 / S2.4: registration is data-driven so adding a new
+// connector no longer requires editing the switch in
+// registerConnectorHookRoutes; the gateway package populates this
+// map in api.go's init() (see the bottom of this file).
+//
+// The handler bodies still live in the gateway package because they
+// reach into APIServer state (logger, otel, config, redactor). The
+// HookEndpoint interface in the connector package supplies the path;
+// the map below supplies the handler. Together they encode the
+// "what" (route) on the connector side and the "how" (gateway-level
+// state plumbing) on this side, with no name-cased switch in either.
+var connectorHookHandlerByName = map[string]func(*APIServer) http.HandlerFunc{}
+
+// registerHookHandler is the registration entry point used by
+// gateway-package init() blocks. Idempotent — duplicate registration
+// for the same name overwrites; the last-writer-wins semantics keeps
+// test fixtures hermetic when they swap a stub handler in.
+func registerHookHandler(name string, factory func(*APIServer) http.HandlerFunc) {
+	connectorHookHandlerByName[name] = factory
+}
+
+// registerConnectorHookRoutes dynamically registers hook endpoints for
+// connectors that implement the HookEndpoint interface and have a
+// matching gateway-side handler factory in connectorHookHandlerByName.
+//
+// Plan C1: when a connector is in the registry but has no factory,
+// we log and skip rather than fall back to a hardcoded path — that
+// way an out-of-tree connector can ship without forcing a gateway
+// rebuild, and a misnamed factory fails loud (logged) rather than
+// silent (a 404 at request time).
+//
+// The optional wrap argument lets callers wrap each registered handler
+// in middleware (e.g. perIPRateLimiter) so a compromised remote caller
+// can't blast the connector hook surface. Loopback is exempt inside
+// perIPRateLimiter, so legitimate local agent traffic is unaffected.
+func (a *APIServer) registerConnectorHookRoutes(mux *http.ServeMux, wrap ...func(http.Handler) http.Handler) {
+	register := func(path string, h http.Handler) {
+		for _, mw := range wrap {
+			if mw != nil {
+				h = mw(h)
+			}
+		}
+		mux.Handle(path, h)
+	}
+
+	if a.connectorRegistry == nil {
+		// No registry plumbed (legacy boot path, tests). Fall back
+		// to the previous hardcoded routes so existing flows keep
+		// working — we never unconditionally register a route the
+		// connector didn't ask for.
+		if f, ok := connectorHookHandlerByName["claudecode"]; ok {
+			register("/api/v1/claude-code/hook", http.HandlerFunc(f(a)))
+		}
+		if f, ok := connectorHookHandlerByName["codex"]; ok {
+			register("/api/v1/codex/hook", http.HandlerFunc(f(a)))
+		}
+		for _, name := range []string{"hermes", "cursor", "windsurf", "geminicli", "copilot"} {
+			if f, ok := connectorHookHandlerByName[name]; ok {
+				register("/api/v1/"+name+"/hook", http.HandlerFunc(f(a)))
+			}
+		}
+		return
+	}
+
+	for _, name := range a.connectorRegistry.Names() {
+		conn, ok := a.connectorRegistry.Get(name)
+		if !ok {
+			continue
+		}
+		he, ok := conn.(connector.HookEndpoint)
+		if !ok {
+			continue
+		}
+		factory, ok := connectorHookHandlerByName[name]
+		if !ok {
+			fmt.Fprintf(os.Stderr,
+				"[api] connector %q implements HookEndpoint but no gateway handler is registered; skipping route %s\n",
+				name, he.HookAPIPath())
+			continue
+		}
+		path := he.HookAPIPath()
+		register(path, http.HandlerFunc(factory(a)))
+		fmt.Fprintf(os.Stderr, "[api] registered hook endpoint: %s → %s\n", name, path)
+	}
 }
 
 // NewAPIServer creates the REST API server bound to the given address.
@@ -124,14 +334,81 @@ func (a *APIServer) Run(ctx context.Context) error {
 	mux.HandleFunc("/v1/guardrail/event", a.handleGuardrailEvent)
 	mux.HandleFunc("/v1/guardrail/evaluate", a.handleGuardrailEvaluate)
 	mux.HandleFunc("/v1/guardrail/config", a.handleGuardrailConfig)
-	mux.HandleFunc("/api/v1/inspect/tool", a.handleInspectTool)
+	mux.HandleFunc("/v1/c3/agent-tokenomics/summary", a.handleC3TokenomicsSummary)
+	// /api/v1/inspect/* and /api/v1/{connector}/hook are both in the
+	// agent's critical path: every connector hook (claude-code-hook,
+	// codex-hook, cursor-hook, ...) hits one of them. Wrap them in a
+	// shared per-IP token bucket so a misbehaving or compromised
+	// REMOTE caller can never blast the path. Loopback callers
+	// (the gateway's own hooks) are exempt inside perIPRateLimiter,
+	// so a legitimate local agent doesn't self-throttle.
+	hookLimiter := perIPRateLimiter(20, 40)
+	inspectMux := http.NewServeMux()
+	inspectMux.HandleFunc("/api/v1/inspect/tool", a.handleInspectTool)
+	inspectMux.HandleFunc("/api/v1/inspect/request", a.handleInspectRequest)
+	inspectMux.HandleFunc("/api/v1/inspect/response", a.handleInspectResponse)
+	inspectMux.HandleFunc("/api/v1/inspect/tool-response", a.handleInspectToolResponse)
+	mux.Handle("/api/v1/inspect/", hookLimiter(inspectMux))
 	mux.HandleFunc("/api/v1/scan/code", a.handleCodeScan)
 	mux.HandleFunc("/api/v1/network-egress", a.handleNetworkEgress)
+	a.registerConnectorHookRoutes(mux, hookLimiter)
+	// OTLP-HTTP receiver for the three signal types codex
+	// (via [otel.exporter.otlp-http]) and Claude Code (via
+	// OTEL_EXPORTER_OTLP_ENDPOINT) post telemetry to. Body shape is
+	// OTLP-JSON; tokenAuth + apiCSRFProtect protect the endpoints
+	// the same way they protect /api/v1/codex/hook. See
+	// internal/gateway/otel_ingest.go.
+	mux.HandleFunc("/v1/logs", a.handleOTLPLogs)
+	mux.HandleFunc("/v1/metrics", a.handleOTLPMetrics)
+	mux.HandleFunc("/v1/traces", a.handleOTLPTraces)
+	mux.HandleFunc("/otlp/", a.handleOTLPPathToken)
+	mux.HandleFunc("/api/v1/agents/discovery", a.handleAgentDiscovery)
+	mux.HandleFunc("/api/v1/ai-usage", a.handleAIUsage)
+	mux.HandleFunc("/api/v1/ai-usage/scan", a.handleAIUsageScan)
+	mux.HandleFunc("/api/v1/ai-usage/discovery", a.handleAIUsageDiscovery)
+	mux.HandleFunc("/api/v1/ai-usage/components", a.handleAIUsageComponents)
+	// Locations + history endpoints share the /api/v1/ai-usage/components/
+	// prefix; the handlers parse {ecosystem}/{name}/{leaf} themselves.
+	// Net/http's mux uses longest-prefix routing, so registering
+	// /api/v1/ai-usage/components/ catches the deeper paths without
+	// shadowing the bare /components endpoint above.
+	mux.HandleFunc("/api/v1/ai-usage/components/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/locations"):
+			a.handleAIUsageComponentLocations(w, r)
+		case strings.HasSuffix(r.URL.Path, "/history"):
+			a.handleAIUsageComponentHistory(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	// Confidence policy inspection + dry-run validate. Lets the
+	// CLI ship `agent confidence policy {show, default, validate}`
+	// without shelling into the sidecar host.
+	mux.HandleFunc("/api/v1/ai-usage/confidence/policy", a.handleAIUsageConfidencePolicy)
+	mux.HandleFunc("/api/v1/ai-usage/confidence/policy/validate", a.handleAIUsageConfidencePolicyValidate)
+	// Codex agent-turn-complete notifier. The notify-bridge.sh shim
+	// installed by the codex connector POSTs codex's JSON arg here
+	// after every turn (see https://developers.openai.com/codex/
+	// config-advanced). Audited as a structured event so the SIEM
+	// can roll up turn counts + completion reasons per session.
+	mux.HandleFunc("/api/v1/codex/notify", a.handleCodexNotify)
+	mux.HandleFunc("/v1/connectors", a.handleConnectors)
 
-	handler := a.metricsMiddleware(csrfProtect(maxBodyMiddleware(mux, 1<<20)))
-	if a.scannerCfg != nil && a.scannerCfg.Gateway.Token != "" {
-		handler = a.tokenAuth(handler)
+	handler := maxBodyMiddleware(mux, 1<<20)
+	handler = a.apiCSRFProtect(handler)
+	handler = a.tokenAuth(handler)
+	handler = a.metricsMiddleware(handler)
+	var reg *AgentRegistry
+	if a.scannerCfg != nil {
+		reg = InstallSharedAgentRegistry(a.scannerCfg.Agent.ID, a.scannerCfg.Agent.Name)
+	} else {
+		reg = InstallSharedAgentRegistry("", "")
 	}
+	handler = CorrelationMiddleware(reg)(handler)
+	// request-ID then OTel so the HTTP server span includes the full chain.
+	handler = requestIDMiddleware(handler)
+	handler = otelHTTPServerMiddleware("sidecar-api", handler)
 
 	srv := &http.Server{
 		Addr:    a.addr,
@@ -170,7 +447,73 @@ func (a *APIServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := a.health.Snapshot()
-	a.writeJSON(w, http.StatusOK, snap)
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	body["provenance"] = version.Current()
+	a.writeJSON(w, http.StatusOK, body)
+}
+
+func (a *APIServer) handleConnectors(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	reg := a.connectorRegistry
+	if reg == nil {
+		reg = connector.NewDefaultRegistry()
+	}
+	type connectorEntry struct {
+		Name               string                           `json:"name"`
+		Description        string                           `json:"description"`
+		Source             string                           `json:"source"`
+		ToolInspectionMode string                           `json:"tool_inspection_mode"`
+		SubprocessPolicy   string                           `json:"subprocess_policy"`
+		HookCapabilities   *connector.HookCapability        `json:"hook_capabilities,omitempty"`
+		Capabilities       *connector.ConnectorCapabilities `json:"capabilities,omitempty"`
+	}
+	avail := reg.Available()
+	entries := make([]connectorEntry, len(avail))
+	for i, info := range avail {
+		entry := connectorEntry{
+			Name:               info.Name,
+			Description:        info.Description,
+			Source:             info.Source,
+			ToolInspectionMode: string(info.ToolInspectionMode),
+			SubprocessPolicy:   string(info.SubprocessPolicy),
+		}
+		if conn, ok := reg.Get(info.Name); ok {
+			opts := connector.SetupOpts{
+				DataDir:      a.configDataDir(),
+				APIAddr:      a.apiAddrForCapabilities(),
+				WorkspaceDir: currentWorkingDir(),
+			}
+			if cp, ok := conn.(connector.ConnectorCapabilityProvider); ok {
+				caps := cp.Capabilities(opts)
+				entry.Capabilities = &caps
+				entry.HookCapabilities = &caps.Hooks
+			}
+			if hp, ok := conn.(connector.HookCapabilityProvider); ok {
+				if entry.HookCapabilities == nil {
+					caps := hp.HookCapabilities(opts)
+					entry.HookCapabilities = &caps
+				}
+			}
+		}
+		entries[i] = entry
+	}
+	resp := map[string]interface{}{
+		"active":     a.connectorName(),
+		"connectors": entries,
+	}
+	a.writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *APIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +525,18 @@ func (a *APIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snap := a.health.Snapshot()
 
 	status := map[string]interface{}{
-		"health": snap,
+		"health":     snap,
+		"provenance": version.Current(),
+		// connector_mode reports which guardrail surface the active
+		// connector is running. The TUI uses this to render the
+		// "Observability mode" banner with the right copy and to
+		// hide proxy-related panels (proxy_addr, openai_base_url
+		// override) when enforcement is off. This is the single
+		// source of truth: the proxy's "running / observability-only"
+		// summary in health.proxy mirrors this but the structured
+		// field below is what programmatic consumers (CLI status,
+		// dashboards) should read.
+		"connector_mode": a.connectorModeSummary(),
 	}
 
 	if a.client != nil && a.client.Hello() != nil {
@@ -191,6 +545,75 @@ func (a *APIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.writeJSON(w, http.StatusOK, status)
+}
+
+// connectorModeSummary returns the per-connector enforcement /
+// observability mode for the active connector. The shape is:
+//
+//	{
+//	  "connector":  "codex" | "claudecode" | "openclaw" | "zeptoclaw",
+//	  "mode":       "guardrail" | "observability",
+//	  "telemetry":  ["hooks", "otel", "notify"],   // active channels
+//	  "proxy_intercept": true | false,
+//	}
+//
+// "guardrail" means the proxy listener is bound and inline blocking
+// is active; "observability" means traffic is NOT intercepted and
+// the gateway only ingests telemetry. Telemetry channels reflect
+// what Setup() actually wired (hooks always on; otel + notify are
+// codex/claude-only; openclaw/zeptoclaw enumerate "hooks" alone).
+func (a *APIServer) connectorModeSummary() map[string]interface{} {
+	name := a.connectorName()
+	mode := "guardrail"
+	intercept := true
+	var telemetry []string
+
+	a.cfgMu.RLock()
+	gc := config.GuardrailConfig{}
+	if a.scannerCfg != nil {
+		gc = a.scannerCfg.Guardrail
+	}
+	a.cfgMu.RUnlock()
+
+	switch name {
+	case "codex":
+		if !gc.CodexEnforcementEnabled {
+			mode = "observability"
+			intercept = false
+		}
+		// codex telemetry always wires all three channels (hooks,
+		// the [otel.exporter.otlp-http] block, the notify bridge).
+		// Setup() runs these unconditionally; we only gate proxy
+		// interception on enforcement.
+		telemetry = []string{"hooks", "otel", "notify"}
+	case "claudecode":
+		if !gc.ClaudeCodeEnforcementEnabled {
+			mode = "observability"
+			intercept = false
+		}
+		// Claude Code uses hooks + the OTel env-block; no notify
+		// equivalent (Anthropic doesn't ship a turn-complete shim).
+		telemetry = []string{"hooks", "otel"}
+	case "hermes", "cursor", "windsurf", "geminicli", "copilot":
+		mode = "observability"
+		intercept = false
+		telemetry = []string{"hooks"}
+		if name == "geminicli" || name == "copilot" {
+			telemetry = append(telemetry, "otel")
+		}
+	default:
+		// openclaw / zeptoclaw / unknown: enforcement is the only
+		// supported mode today. Hooks are wired by the connector;
+		// no native OTel surface from those agents.
+		telemetry = []string{"hooks"}
+	}
+
+	return map[string]interface{}{
+		"connector":       name,
+		"mode":            mode,
+		"telemetry":       telemetry,
+		"proxy_intercept": intercept,
+	}
 }
 
 type skillActionRequest struct {
@@ -227,7 +650,7 @@ func (a *APIServer) handleSkillDisable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-skill-disable", req.SkillKey, "disabled via REST API")
+		_ = a.logger.LogActionCtx(r.Context(), "api-skill-disable", req.SkillKey, "disabled via REST API")
 	}
 	a.writeJSON(w, http.StatusOK, map[string]string{"status": "disabled", "skillKey": req.SkillKey})
 }
@@ -262,7 +685,7 @@ func (a *APIServer) handleSkillEnable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-skill-enable", req.SkillKey, "enabled via REST API")
+		_ = a.logger.LogActionCtx(r.Context(), "api-skill-enable", req.SkillKey, "enabled via REST API")
 	}
 	a.writeJSON(w, http.StatusOK, map[string]string{"status": "enabled", "skillKey": req.SkillKey})
 }
@@ -303,7 +726,7 @@ func (a *APIServer) handlePluginDisable(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-plugin-disable", req.PluginName, "disabled via REST API")
+		_ = a.logger.LogActionCtx(r.Context(), "api-plugin-disable", req.PluginName, "disabled via REST API")
 	}
 	a.writeJSON(w, http.StatusOK, map[string]string{"status": "disabled", "pluginName": req.PluginName})
 }
@@ -340,7 +763,7 @@ func (a *APIServer) handlePluginEnable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-plugin-enable", req.PluginName, "enabled via REST API")
+		_ = a.logger.LogActionCtx(r.Context(), "api-plugin-enable", req.PluginName, "enabled via REST API")
 	}
 	a.writeJSON(w, http.StatusOK, map[string]string{"status": "enabled", "pluginName": req.PluginName})
 }
@@ -457,7 +880,7 @@ func (a *APIServer) handleConfigPatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-config-patch", req.Path, fmt.Sprintf("patched via REST API value_type=%T", req.Value))
+		_ = a.logger.LogActionCtx(r.Context(), "api-config-patch", req.Path, fmt.Sprintf("patched via REST API value_type=%T", req.Value))
 	}
 	a.writeJSON(w, http.StatusOK, map[string]string{"status": "patched", "path": req.Path})
 }
@@ -530,7 +953,7 @@ func (a *APIServer) handleEnforceBlock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.logger != nil {
-			_ = a.logger.LogAction("api-enforce-block", req.TargetName, fmt.Sprintf("type=%s reason=%s", req.TargetType, truncate(reason, 120)))
+			_ = a.logger.LogActionCtx(r.Context(), "api-enforce-block", req.TargetName, fmt.Sprintf("type=%s reason=%s", req.TargetType, truncate(reason, 120)))
 		}
 		a.writeJSON(w, http.StatusOK, map[string]string{"status": "blocked"})
 	case http.MethodDelete:
@@ -539,7 +962,7 @@ func (a *APIServer) handleEnforceBlock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.logger != nil {
-			_ = a.logger.LogAction("api-enforce-unblock", req.TargetName, fmt.Sprintf("type=%s", req.TargetType))
+			_ = a.logger.LogActionCtx(r.Context(), "api-enforce-unblock", req.TargetName, fmt.Sprintf("type=%s", req.TargetType))
 		}
 		a.writeJSON(w, http.StatusOK, map[string]string{"status": "unblocked"})
 	}
@@ -618,7 +1041,7 @@ func (a *APIServer) handleEnforceAllow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-enforce-allow", policyName, fmt.Sprintf("type=%s reason=%s", req.TargetType, truncate(reason, 120)))
+		_ = a.logger.LogActionCtx(r.Context(), "api-enforce-allow", policyName, fmt.Sprintf("type=%s reason=%s", req.TargetType, truncate(reason, 120)))
 	}
 	a.writeJSON(w, http.StatusOK, map[string]string{"status": "allowed"})
 }
@@ -748,7 +1171,7 @@ func (a *APIServer) handleAuditEvent(w http.ResponseWriter, r *http.Request) {
 	if event.Severity == "" {
 		event.Severity = "INFO"
 	}
-	if err := a.store.LogEvent(event); err != nil {
+	if err := persistAuditEvent(a.logger, a.store, event); err != nil {
 		a.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -781,6 +1204,11 @@ func (a *APIServer) handlePolicyEvaluate(w http.ResponseWriter, r *http.Request)
 	if a.otel != nil {
 		ctx, span = a.otel.StartPolicySpan(ctx, "admission", req.Input.TargetType, req.Input.TargetName)
 	}
+	endAdmission := func(verdict, reason string) {
+		if a.otel != nil && span != nil {
+			a.otel.EndPolicySpan(span, "admission", verdict, reason, start)
+		}
+	}
 
 	input := policy.AdmissionInput{
 		TargetType: req.Input.TargetType,
@@ -798,12 +1226,21 @@ func (a *APIServer) handlePolicyEvaluate(w http.ResponseWriter, r *http.Request)
 
 	out, err := a.evaluateAdmissionPolicy(ctx, input)
 	if err != nil {
+		endAdmission("error", err.Error())
 		a.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
 	}
 
 	if a.otel != nil {
-		a.otel.EndPolicySpan(span, "admission", out.Verdict, out.Reason, start)
+		endAdmission(out.Verdict, out.Reason)
+		a.otel.RecordAdmissionDecision(ctx, out.Verdict, req.Input.TargetType, "api")
+		a.otel.RecordPolicyEvaluation(ctx, "admission", out.Verdict)
+		latencyMs := float64(time.Since(start).Milliseconds())
+		a.otel.RecordPolicyLatency(ctx, "admission", latencyMs)
+		// Feed the <2000ms block SLO histogram for every admission
+		// decision so the dashboard can compare blocked vs allowed
+		// latency distributions.
+		a.otel.RecordBlockSLO(ctx, req.Input.TargetType, latencyMs)
 		if out.Verdict == "blocked" || out.Verdict == "rejected" {
 			a.otel.EmitPolicyDecision("admission", out.Verdict, req.Input.TargetName, req.Input.TargetType, out.Reason, nil)
 		}
@@ -882,6 +1319,20 @@ func (a *APIServer) handleToolsCatalog(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func scanAPIResponseEnvelope(result *scanner.ScanResult) map[string]interface{} {
+	bySev := make(map[string]int)
+	for _, f := range result.Findings {
+		bySev[string(f.Severity)]++
+	}
+	return map[string]interface{}{
+		"scan_id":                    uuid.New().String(),
+		"verdict":                    string(result.MaxSeverity()),
+		"provenance":                 version.Current(),
+		"findings_count_by_severity": bySev,
+		"result":                     result,
+	}
+}
+
 // ---------------------------------------------------------------------------
 // POST /v1/skill/scan — run skill scanner on a local path (Option 2: remote scan)
 // ---------------------------------------------------------------------------
@@ -921,7 +1372,16 @@ func (a *APIServer) handleSkillScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ss := scanner.NewSkillScanner(a.scannerCfg.Scanners.SkillScanner, a.scannerCfg.InspectLLM, a.scannerCfg.CiscoAIDefense)
+	// Route through the unified resolver so top-level ``llm:`` defaults
+	// flow into the skill scanner with ``scanners.skill.llm:`` overrides
+	// applied on top. ``NewSkillScannerFromLLM`` is the post-v5
+	// constructor; the legacy ``NewSkillScanner`` path is kept alive
+	// only for tests that still pass ``InspectLLMConfig``.
+	ss := scanner.NewSkillScannerFromLLM(
+		a.scannerCfg.Scanners.SkillScanner,
+		a.scannerCfg.ResolveLLM("scanners.skill"),
+		a.scannerCfg.CiscoAIDefense,
+	)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
@@ -936,11 +1396,11 @@ func (a *APIServer) handleSkillScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-skill-scan", req.Target, fmt.Sprintf("findings=%d max=%s", len(result.Findings), result.MaxSeverity()))
-		_ = a.logger.LogScanWithVerdict(result, "")
+		_ = a.logger.LogActionCtx(r.Context(), "api-skill-scan", req.Target, fmt.Sprintf("findings=%d max=%s", len(result.Findings), result.MaxSeverity()))
+		_ = a.logger.LogScanWithCorrelation(r.Context(), result, "", ScanCorrelationFromContext(r.Context()))
 	}
 
-	a.writeJSON(w, http.StatusOK, result)
+	a.writeJSON(w, http.StatusOK, scanAPIResponseEnvelope(result))
 }
 
 func (a *APIServer) handlePluginScan(w http.ResponseWriter, r *http.Request) {
@@ -983,11 +1443,11 @@ func (a *APIServer) handlePluginScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-plugin-scan", req.Target, fmt.Sprintf("findings=%d max=%s", len(result.Findings), result.MaxSeverity()))
-		_ = a.logger.LogScanWithVerdict(result, "")
+		_ = a.logger.LogActionCtx(r.Context(), "api-plugin-scan", req.Target, fmt.Sprintf("findings=%d max=%s", len(result.Findings), result.MaxSeverity()))
+		_ = a.logger.LogScanWithCorrelation(r.Context(), result, "", ScanCorrelationFromContext(r.Context()))
 	}
 
-	a.writeJSON(w, http.StatusOK, result)
+	a.writeJSON(w, http.StatusOK, scanAPIResponseEnvelope(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,7 +1480,11 @@ func (a *APIServer) handleMCPScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ms := scanner.NewMCPScanner(a.scannerCfg.Scanners.MCPScanner, a.scannerCfg.InspectLLM, a.scannerCfg.CiscoAIDefense)
+	ms := scanner.NewMCPScannerFromLLM(
+		a.scannerCfg.Scanners.MCPScanner,
+		a.scannerCfg.ResolveLLM("scanners.mcp"),
+		a.scannerCfg.CiscoAIDefense,
+	)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
@@ -1035,11 +1499,11 @@ func (a *APIServer) handleMCPScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-mcp-scan", req.Target, fmt.Sprintf("findings=%d max=%s", len(result.Findings), result.MaxSeverity()))
-		_ = a.logger.LogScanWithVerdict(result, "")
+		_ = a.logger.LogActionCtx(r.Context(), "api-mcp-scan", req.Target, fmt.Sprintf("findings=%d max=%s", len(result.Findings), result.MaxSeverity()))
+		_ = a.logger.LogScanWithCorrelation(r.Context(), result, "", ScanCorrelationFromContext(r.Context()))
 	}
 
-	a.writeJSON(w, http.StatusOK, result)
+	a.writeJSON(w, http.StatusOK, scanAPIResponseEnvelope(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,7 +1539,7 @@ func (a *APIServer) handleSkillFetch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("api-skill-fetch", req.Target, "streaming skill tar.gz")
+		_ = a.logger.LogActionCtx(r.Context(), "api-skill-fetch", req.Target, "streaming skill tar.gz")
 	}
 
 	w.Header().Set("Content-Type", "application/gzip")
@@ -1147,6 +1611,7 @@ type guardrailEventRequest struct {
 	CiscoElapsedMs float64  `json:"cisco_elapsed_ms"`
 	TokensIn       *int64   `json:"tokens_in,omitempty"`
 	TokensOut      *int64   `json:"tokens_out,omitempty"`
+	AgentName      string   `json:"agent_name,omitempty"`
 }
 
 func (a *APIServer) handleGuardrailEvent(w http.ResponseWriter, r *http.Request) {
@@ -1165,26 +1630,80 @@ func (a *APIServer) handleGuardrailEvent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// PR #141 audit M6: compute the redacted reason BEFORE the details
+	// string is composed so the audit-store row, the gateway.log line,
+	// and any sink-forwarded copy all carry the redacted form. The
+	// upstream rule-id literal is still preserved on stderr (see
+	// switch-block below) for operator-facing visibility, but every
+	// persisted surface now matches the rest of the v7 redaction
+	// contract.
+	redactedReason := redaction.Reason(req.Reason)
 	details := fmt.Sprintf("direction=%s action=%s severity=%s findings=%d elapsed_ms=%.1f",
 		req.Direction, req.Action, req.Severity, len(req.Findings), req.ElapsedMs)
 	if req.Reason != "" {
-		details += fmt.Sprintf(" reason=%s", truncate(req.Reason, 120))
+		details += fmt.Sprintf(" reason=%s", truncate(redactedReason, 120))
 	}
 
+	if nfs := NormalizeScanVerdict(&ScanVerdict{
+		Severity: req.Severity,
+		Findings: req.Findings,
+	}); len(nfs) > 0 {
+		ids := make([]string, 0, len(nfs))
+		seen := make(map[string]bool, len(nfs))
+		for _, nf := range nfs {
+			if seen[nf.CanonicalID] {
+				continue
+			}
+			seen[nf.CanonicalID] = true
+			ids = append(ids, nf.CanonicalID)
+			if len(ids) >= 8 {
+				break
+			}
+		}
+		details += fmt.Sprintf(" canonical=%s", strings.Join(ids, ","))
+	}
+
+	// Both Reason and Findings are composed upstream by the
+	// guardrail proxy and routinely embed the matched literal
+	// in RULE-ID:description form. redactedReason is computed
+	// above (see audit M6); the same Reveal-aware redaction is
+	// applied to each finding for parity with the persisted
+	// `details` string. Rule IDs survive intact in either form.
+	redactedFindings := make([]string, len(req.Findings))
+	for i, f := range req.Findings {
+		redactedFindings[i] = redaction.Reason(f)
+	}
 	switch req.Action {
 	case "block":
 		fmt.Fprintf(os.Stderr, "[guardrail] BLOCKED %s: model=%s severity=%s reason=%q findings=%v\n",
-			req.Direction, req.Model, req.Severity, req.Reason, req.Findings)
+			req.Direction, req.Model, req.Severity, redactedReason, redactedFindings)
 	case "alert":
 		fmt.Fprintf(os.Stderr, "[guardrail] ALERT %s: model=%s severity=%s reason=%q findings=%v\n",
-			req.Direction, req.Model, req.Severity, req.Reason, req.Findings)
+			req.Direction, req.Model, req.Severity, redactedReason, redactedFindings)
 	default:
 		fmt.Fprintf(os.Stderr, "[guardrail] OK %s: model=%s severity=%s elapsed=%.0fms\n",
 			req.Direction, req.Model, req.Severity, req.ElapsedMs)
 	}
 
+	requestID := RequestIDFromContext(r.Context())
+	if requestID != "" {
+		// Append the correlation key so the human-readable
+		// gateway.log line (which still routes through LogAction
+		// and does not carry structured fields) is also searchable
+		// by request_id. Structured sinks pick it up from the
+		// dedicated Event.RequestID column below.
+		details += fmt.Sprintf(" request_id=%s", requestID)
+	}
 	if a.logger != nil {
-		_ = a.logger.LogAction("guardrail-verdict", req.Model, details)
+		// v7 envelope threading: see review finding C1. The previous
+		// LogActionWithCorrelation carried only trace_id + request_id
+		// onto the guardrail-verdict audit row — every other
+		// dimension (session_id, agent_*, policy_id, destination_app,
+		// tool_*) was silently dropped before the row reached
+		// SQLite/sinks/OTel. LogActionCtx routes through the same
+		// ctx envelope the middleware already stamped for this
+		// request so all five surfaces agree.
+		_ = a.logger.LogActionCtx(r.Context(), "guardrail-verdict", req.Model, details)
 	}
 	if a.store != nil {
 		evt := audit.Event{
@@ -1193,9 +1712,21 @@ func (a *APIServer) handleGuardrailEvent(w http.ResponseWriter, r *http.Request)
 			Severity:  req.Severity,
 			Details:   details,
 			Timestamp: time.Now().UTC(),
+			RequestID: requestID,
 		}
+		// Store-level twin row (TUI-only surface) — ApplyEnvelope
+		// keeps it in lockstep with the logger row above.
+		audit.ApplyEnvelope(&evt, audit.EnvelopeFromContext(r.Context()))
 		_ = a.store.LogEvent(evt)
 	}
+	_ = persistAuditEvent(a.logger, a.store, audit.Event{
+		Action:    "guardrail-inspection",
+		Target:    req.Model,
+		Severity:  req.Severity,
+		Details:   details,
+		Timestamp: time.Now().UTC(),
+		RequestID: requestID,
+	})
 
 	if a.otel != nil {
 		ctx := r.Context()
@@ -1213,7 +1744,19 @@ func (a *APIServer) handleGuardrailEvent(w http.ResponseWriter, r *http.Request)
 			if req.TokensOut != nil {
 				tOut = *req.TokensOut
 			}
-			a.otel.RecordLLMTokens(ctx, "chat", "defenseclaw", req.Model, "openclaw", tIn, tOut)
+			agentName := strings.TrimSpace(req.AgentName)
+			agentID := ""
+			if reg := SharedAgentRegistry(); reg != nil {
+				if agentName == "" && reg.AgentName() != "" {
+					agentName = reg.AgentName()
+				}
+				agentID = reg.AgentID()
+			}
+			if agentName == "" {
+				agentName = a.connectorName()
+			}
+			agentName = cleanAgentName(agentName)
+			a.otel.RecordLLMTokens(ctx, "chat", "defenseclaw", req.Model, agentName, agentID, tIn, tOut)
 		}
 	}
 
@@ -1260,6 +1803,29 @@ func (a *APIServer) handleGuardrailEvaluate(w http.ResponseWriter, r *http.Reque
 		ContentLength: req.ContentLength,
 	}
 
+	// Inject the live HILT configuration so the Rego policy reads
+	// `input.hilt.*` and config.yaml stays the single source of truth.
+	// Without this, the policy would fall back to `data.guardrail.hilt`
+	// in policies/rego/data.json, which historically drifted out of sync
+	// with config.yaml and surfaced HIGH-severity findings as `alert`
+	// instead of `confirm`. See cmd_setup.py:_sync_guardrail_hilt_to_opa
+	// for the legacy mirror — preserved as a fallback for non-gateway
+	// callers (e.g. direct `opa eval`) but no longer authoritative for
+	// requests routed through this endpoint.
+	if a.scannerCfg != nil {
+		a.cfgMu.RLock()
+		hilt := a.scannerCfg.Guardrail.HILT
+		a.cfgMu.RUnlock()
+		minSev := strings.ToUpper(strings.TrimSpace(hilt.MinSeverity))
+		if minSev == "" {
+			minSev = "HIGH"
+		}
+		input.HILT = &policy.GuardrailHILTInput{
+			Enabled:     hilt.Enabled,
+			MinSeverity: minSev,
+		}
+	}
+
 	out, err := a.evaluateGuardrailPolicy(r.Context(), input)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[guardrail] evaluate error: %v\n", err)
@@ -1274,10 +1840,15 @@ func (a *APIServer) handleGuardrailEvaluate(w http.ResponseWriter, r *http.Reque
 	}
 
 	fmt.Fprintf(os.Stderr, "[guardrail] evaluate <<< action=%s severity=%s sources=%v reason=%q\n",
-		out.Action, out.Severity, out.ScannerSources, truncate(out.Reason, 120))
+		out.Action, out.Severity, out.ScannerSources,
+		redaction.Reason(truncate(out.Reason, 120)))
 
+	requestID := RequestIDFromContext(r.Context())
+	if requestID != "" {
+		details += fmt.Sprintf(" request_id=%s", requestID)
+	}
 	if a.logger != nil {
-		_ = a.logger.LogAction("guardrail-opa-verdict", req.Model, details)
+		_ = a.logger.LogActionCtx(r.Context(), "guardrail-opa-verdict", req.Model, details)
 	}
 	if a.store != nil {
 		evt := audit.Event{
@@ -1286,9 +1857,19 @@ func (a *APIServer) handleGuardrailEvaluate(w http.ResponseWriter, r *http.Reque
 			Severity:  out.Severity,
 			Details:   details,
 			Timestamp: time.Now().UTC(),
+			RequestID: requestID,
 		}
+		audit.ApplyEnvelope(&evt, audit.EnvelopeFromContext(r.Context()))
 		_ = a.store.LogEvent(evt)
 	}
+	_ = persistAuditEvent(a.logger, a.store, audit.Event{
+		Action:    "guardrail-opa-inspection",
+		Target:    req.Model,
+		Severity:  out.Severity,
+		Details:   details,
+		Timestamp: time.Now().UTC(),
+		RequestID: requestID,
+	})
 
 	if a.otel != nil {
 		ctx := r.Context()
@@ -1317,6 +1898,31 @@ func (a *APIServer) handleGuardrailConfig(w http.ResponseWriter, r *http.Request
 		a.writeJSON(w, http.StatusOK, cfg)
 
 	case http.MethodPatch:
+		// PR #141 audit C1: defense-in-depth gate. tokenAuth already
+		// fail-closes when no gateway token is configured, but mode
+		// changes are too security-sensitive to depend on a single
+		// middleware layer. A future refactor that exposes this
+		// handler outside the tokenAuth chain (or a misconfigured
+		// custom mux) must not silently downgrade `action` → `observe`
+		// without an authenticated caller. Re-validate here with the
+		// same constant-time compare tokenAuth uses.
+		if a.scannerCfg != nil {
+			token := ""
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+				token = strings.TrimPrefix(auth, "Bearer ")
+			}
+			if token == "" {
+				token = r.Header.Get("X-DefenseClaw-Token")
+			}
+			expected := a.scannerCfg.Gateway.Token
+			if expected == "" || token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
+				a.writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "guardrail config changes require a valid gateway token — set DEFENSECLAW_GATEWAY_TOKEN",
+				})
+				return
+			}
+		}
+
 		var req map[string]string
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			a.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -1367,7 +1973,7 @@ func (a *APIServer) handleGuardrailConfig(w http.ResponseWriter, r *http.Request
 		a.cfgMu.Unlock()
 
 		if a.logger != nil {
-			_ = a.logger.LogAction("guardrail-config-reload", "", strings.Join(changed, " "))
+			_ = a.logger.LogActionCtx(r.Context(), "guardrail-config-reload", "", strings.Join(changed, " "))
 		}
 
 		a.writeJSON(w, http.StatusOK, resp)
@@ -1405,7 +2011,6 @@ func (a *APIServer) evaluateGuardrailPolicy(ctx context.Context, input policy.Gu
 	}
 
 	sev := "NONE"
-	action := "allow"
 	var sources []string
 	for _, res := range []*policy.GuardrailScanResult{input.LocalResult, input.CiscoResult} {
 		if res == nil {
@@ -1414,13 +2019,13 @@ func (a *APIServer) evaluateGuardrailPolicy(ctx context.Context, input policy.Gu
 		rank := map[string]int{"NONE": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 		if rank[res.Severity] > rank[sev] {
 			sev = res.Severity
-			action = res.Action
 		}
 		if res.Severity != "NONE" {
 			sources = append(sources, "scanner")
 		}
 	}
 
+	action := guardrailFallbackActionForSeverity(sev)
 	if input.Mode == "observe" && action == "block" {
 		action = "alert"
 	}
@@ -1434,6 +2039,12 @@ func (a *APIServer) evaluateGuardrailPolicy(ctx context.Context, input policy.Gu
 }
 
 // metricsMiddleware records HTTP request count and duration via OTel.
+//
+// SECURITY (Plan B5): the path-token OTLP endpoint encodes the master gateway
+// bearer token as a URL segment, so we MUST sanitize r.URL.Path before any
+// telemetry sink sees it — otherwise the token would leak to any backend the
+// gateway exports OTel metrics to. We also prefer r.Pattern when set so
+// parametric routes don't blow up label cardinality.
 func (a *APIServer) metricsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.otel == nil {
@@ -1444,7 +2055,11 @@ func (a *APIServer) metricsMiddleware(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
 		durationMs := float64(time.Since(t0).Milliseconds())
-		a.otel.RecordHTTPRequest(r.Context(), r.Method, r.URL.Path, sw.status, durationMs)
+		route := r.Pattern
+		if route == "" {
+			route = sanitizeRouteForTelemetry(r.URL.Path)
+		}
+		a.otel.RecordHTTPRequest(r.Context(), r.Method, route, sw.status, durationMs)
 	})
 }
 
@@ -1473,6 +2088,13 @@ func (a *APIServer) tokenAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		route := r.Pattern
+		if route == "" {
+			// SECURITY (Plan B5): sanitize so the OTLP path-token is never
+			// recorded as a route attribute on auth-failure telemetry.
+			route = sanitizeRouteForTelemetry(r.URL.Path)
+		}
+		ctx := r.Context()
 
 		token := ""
 		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
@@ -1482,10 +2104,168 @@ func (a *APIServer) tokenAuth(next http.Handler) http.Handler {
 			token = r.Header.Get("X-DefenseClaw-Token")
 		}
 
-		expected := a.scannerCfg.Gateway.Token
-		if token != expected {
+		expected := ""
+		if a.scannerCfg != nil {
+			expected = a.scannerCfg.Gateway.Token
+		}
+		if expected == "" {
+			// Plan B2 / S0.2: fail-closed when no token is configured.
+			// EnsureGatewayToken synthesizes one at boot, so this branch
+			// is unreachable in production. Treat it as a misconfiguration
+			// (503) rather than silently allowing loopback — the previous
+			// "no token, trust loopback" path was a local-IDOR risk.
+			a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthMissingToken, "no_token_configured")
+			http.Error(w, `{"error":"sidecar misconfigured: no gateway token"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if token == "" {
+			if pathToken, source, ok := parseOTLPPathToken(r.URL.Path); ok && connector.IsLoopback(r) {
+				// Accept either the master gateway bearer (legacy
+				// path; still allowed for backwards compatibility
+				// with deployments that have not regenerated their
+				// connector OTLP tokens) or the per-source scoped
+				// token. The per-source token is preferred because
+				// it cannot be replayed against /api/v1/* routes
+				// and is bound to a single connector's OTLP
+				// namespace. See connector/otlp_token.go.
+				if subtle.ConstantTimeCompare([]byte(pathToken), []byte(expected)) == 1 {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if scoped := a.lookupOTLPPathToken(source); scoped != "" &&
+					subtle.ConstantTimeCompare([]byte(pathToken), []byte(scoped)) == 1 {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+		if token == "" {
+			a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthMissingToken, "missing_token")
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
+		}
+		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
+			a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthInvalidToken, "invalid_token")
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *APIServer) emitHTTPAuthFailure(ctx context.Context, r *http.Request, route string, code gatewaylog.ErrorCode, metricReason string) {
+	actor := "anonymous"
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" || r.Header.Get("X-DefenseClaw-Token") != "" {
+		actor = "claimed"
+	}
+	msg := fmt.Sprintf("sidecar API auth failure (actor=%s client_ip=%s ua=%q)",
+		actor, ClientIPRedacted(r), TruncateUserAgent256(r.UserAgent()))
+	emitGatewayError(ctx, gatewaylog.SubsystemAuth, code, msg, nil)
+	if a.otel != nil {
+		a.otel.RecordHTTPAuthFailure(ctx, route, metricReason)
+	}
+}
+
+// apiCSRFProtect is the CSRF gate for the REST API with structured auth telemetry.
+//
+// Plan A3 (S0.13): GET/HEAD remain exempt because the inspect handlers (and
+// every state-changing endpoint) reject non-POST. OPTIONS is no longer a
+// blanket exemption — CORS preflight is rejected via the same Sec-Fetch-Site
+// gate that protects POST. There is no legitimate cross-origin caller of
+// the sidecar API today; if one is added, it must explicitly bypass this
+// gate by setting Sec-Fetch-Site to same-origin or none in a non-browser
+// caller (where the header is absent).
+func (a *APIServer) apiCSRFProtect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		route := r.Pattern
+		if route == "" {
+			// SECURITY (Plan B5): never let the path-token reach a metric label.
+			route = sanitizeRouteForTelemetry(r.URL.Path)
+		}
+		ctx := r.Context()
+
+		// Sec-Fetch-Site is a browser-enforced header that cannot be spoofed
+		// by JavaScript. When present, reject cross-site requests outright.
+		// For OPTIONS (CORS preflight), this is the primary signal.
+		if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" {
+			if sfs != "same-origin" && sfs != "none" {
+				a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthCSRFMismatch, "sec_fetch_site_rejected")
+				http.Error(w, `{"error":"cross-site request rejected"}`, http.StatusForbidden)
+				return
+			}
+		}
+		if _, _, ok := parseOTLPPathToken(r.URL.Path); ok && connector.IsLoopback(r) {
+			// SECURITY (Plan B5 follow-up): the X-DefenseClaw-Client header
+			// CANNOT be enforced here because OTLP exporters (Gemini CLI's
+			// settings.json, etc.) cannot set arbitrary HTTP headers — only
+			// path / Content-Type / body. We do however enforce:
+			//   1. Loopback (the conditional above; a non-loopback request
+			//      bypasses this branch entirely and falls into the standard
+			//      CSRF gate).
+			//   2. localhost Origin if the browser supplied one (prevents
+			//      non-loopback DNS rebinding from sneaking through).
+			//   3. An OTLP Content-Type, mirroring the unparameterized
+			//      /v1/logs|metrics|traces gate below, so a browser cannot
+			//      smuggle a CSRF POST with default text/plain or
+			//      application/x-www-form-urlencoded.
+			if origin := r.Header.Get("Origin"); origin != "" && !isLocalhostOrigin(origin) {
+				a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthOriginBlocked, "origin_blocked")
+				http.Error(w, `{"error":"non-localhost Origin rejected"}`, http.StatusForbidden)
+				return
+			}
+			if !isOTLPContentType(r.Header.Get("Content-Type")) {
+				a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthCSRFMismatch, "bad_content_type")
+				http.Error(w, `{"error":"Content-Type must be application/json or application/x-protobuf"}`, http.StatusUnsupportedMediaType)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// CORS preflights legitimately have no body / Content-Type but
+		// browsers always set Origin and Sec-Fetch-Site=cross-site for them.
+		// If an OPTIONS reaches here with same-origin / no Sec-Fetch-Site
+		// (curl, internal callers) it must still present the CSRF tag.
+		if r.Method == http.MethodOptions {
+			if r.Header.Get("X-DefenseClaw-Client") == "" {
+				a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthCSRFMismatch, "csrf_mismatch_options")
+				http.Error(w, `{"error":"missing X-DefenseClaw-Client header"}`, http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if r.Header.Get("X-DefenseClaw-Client") == "" {
+			a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthCSRFMismatch, "csrf_mismatch")
+			http.Error(w, `{"error":"missing X-DefenseClaw-Client header"}`, http.StatusForbidden)
+			return
+		}
+
+		ct := r.Header.Get("Content-Type")
+		if isOTLPEndpointPath(r.URL.Path) {
+			if !isOTLPContentType(ct) {
+				a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthCSRFMismatch, "bad_content_type")
+				http.Error(w, `{"error":"Content-Type must be application/json or application/x-protobuf"}`, http.StatusUnsupportedMediaType)
+				return
+			}
+		} else if !strings.Contains(ct, "application/json") {
+			a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthCSRFMismatch, "bad_content_type")
+			http.Error(w, `{"error":"Content-Type must be application/json"}`, http.StatusUnsupportedMediaType)
+			return
+		}
+
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if !isLocalhostOrigin(origin) {
+				a.emitHTTPAuthFailure(ctx, r, route, gatewaylog.ErrCodeAuthOriginBlocked, "origin_blocked")
+				http.Error(w, `{"error":"non-localhost Origin rejected"}`, http.StatusForbidden)
+				return
+			}
 		}
 
 		next.ServeHTTP(w, r)
@@ -1515,6 +2295,13 @@ func csrfProtect(next http.Handler) http.Handler {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
 			return
+		}
+
+		if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" {
+			if sfs != "same-origin" && sfs != "none" {
+				http.Error(w, `{"error":"cross-site request rejected"}`, http.StatusForbidden)
+				return
+			}
 		}
 
 		if r.Header.Get("X-DefenseClaw-Client") == "" {
@@ -1664,21 +2451,29 @@ func (a *APIServer) handlePolicyEvaluateFirewall(w http.ResponseWriter, r *http.
 	if a.otel != nil {
 		ctx, span = a.otel.StartPolicySpan(ctx, "firewall", "network", input.Destination)
 	}
+	endFw := func(verdict, detail string) {
+		if a.otel != nil && span != nil {
+			a.otel.EndPolicySpan(span, "firewall", verdict, detail, start)
+		}
+	}
 
 	engine, err := a.loadPolicyEngine()
 	if err != nil {
+		endFw("error", err.Error())
 		a.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
 	}
 
 	out, err := engine.EvaluateFirewall(ctx, input)
 	if err != nil {
+		endFw("error", err.Error())
 		a.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 
 	if a.otel != nil {
-		a.otel.EndPolicySpan(span, "firewall", out.Action, out.RuleName, start)
+		endFw(out.Action, out.RuleName)
+		a.otel.RecordPolicyEvaluation(ctx, "firewall", out.Action)
 		if out.Action == "deny" || out.Action == "block" {
 			a.otel.EmitPolicyDecision("firewall", out.Action, input.Destination, "network", out.RuleName, nil)
 		}
@@ -1709,15 +2504,22 @@ func (a *APIServer) handlePolicyEvaluateAudit(w http.ResponseWriter, r *http.Req
 	if a.otel != nil {
 		ctx, span = a.otel.StartPolicySpan(ctx, "audit", input.EventType, input.Severity)
 	}
+	endAud := func(verdict, detail string) {
+		if a.otel != nil && span != nil {
+			a.otel.EndPolicySpan(span, "audit", verdict, detail, start)
+		}
+	}
 
 	engine, err := a.loadPolicyEngine()
 	if err != nil {
+		endAud("error", err.Error())
 		a.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
 	}
 
 	out, err := engine.EvaluateAudit(ctx, input)
 	if err != nil {
+		endAud("error", err.Error())
 		a.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1727,7 +2529,8 @@ func (a *APIServer) handlePolicyEvaluateAudit(w http.ResponseWriter, r *http.Req
 		if out.Retain {
 			verdict = "retain"
 		}
-		a.otel.EndPolicySpan(span, "audit", verdict, out.RetainReason, start)
+		endAud(verdict, out.RetainReason)
+		a.otel.RecordPolicyEvaluation(ctx, "audit", verdict)
 	}
 
 	a.writeJSON(w, http.StatusOK, out)
@@ -1759,15 +2562,22 @@ func (a *APIServer) handlePolicyEvaluateSkillActions(w http.ResponseWriter, r *h
 	if a.otel != nil {
 		ctx, span = a.otel.StartPolicySpan(ctx, "skill-actions", input.TargetType, input.Severity)
 	}
+	endSkill := func(verdict, detail string) {
+		if a.otel != nil && span != nil {
+			a.otel.EndPolicySpan(span, "skill-actions", verdict, detail, start)
+		}
+	}
 
 	engine, err := a.loadPolicyEngine()
 	if err != nil {
+		endSkill("error", err.Error())
 		a.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
 	}
 
 	out, err := engine.EvaluateSkillActions(ctx, input)
 	if err != nil {
+		endSkill("error", err.Error())
 		a.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1777,7 +2587,8 @@ func (a *APIServer) handlePolicyEvaluateSkillActions(w http.ResponseWriter, r *h
 		if out.ShouldBlock {
 			verdict = "block"
 		}
-		a.otel.EndPolicySpan(span, "skill-actions", verdict, "", start)
+		endSkill(verdict, "")
+		a.otel.RecordPolicyEvaluation(ctx, "skill-actions", verdict)
 	}
 
 	a.writeJSON(w, http.StatusOK, out)
@@ -1835,14 +2646,23 @@ func (a *APIServer) handlePolicyReload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Any cached LLM-judge verdict was rendered under the previous
+	// policy; drop it in O(1) so the next call re-evaluates under
+	// the fresh rulepack. Safe no-op when the cache is unset.
+	InvalidateJudgeVerdictCache()
+
 	if a.otel != nil {
 		a.otel.RecordPolicyReload(r.Context(), "success")
 		a.otel.EmitPolicyDecision("reload", "success", a.scannerCfg.PolicyDir, "", "OPA policy reloaded via API", nil)
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogAction("policy-reload", a.scannerCfg.PolicyDir, "OPA policy reloaded via API")
+		_ = a.logger.LogActionCtx(r.Context(), "policy-reload", a.scannerCfg.PolicyDir, "OPA policy reloaded via API")
 	}
+	emitLifecycle(r.Context(), "policy", "reload", map[string]string{
+		"policy_dir": a.scannerCfg.PolicyDir,
+		"source":     "api",
+	})
 
 	a.writeJSON(w, http.StatusOK, map[string]string{
 		"status":     "reloaded",
@@ -1897,7 +2717,7 @@ func (a *APIServer) handleCodeScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.logger != nil {
-		_ = a.logger.LogScan(result)
+		_ = a.logger.LogScanWithCorrelation(r.Context(), result, "", ScanCorrelationFromContext(r.Context()))
 	}
 
 	a.writeJSON(w, http.StatusOK, result)

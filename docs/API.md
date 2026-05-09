@@ -1,7 +1,7 @@
 # DefenseClaw Sidecar REST API
 
 The sidecar exposes a localhost-only REST API on `127.0.0.1:{gateway.api_port}`
-(default `18790`). All responses are `application/json`. Mutating requests
+(default `18970`). All responses are `application/json`. Mutating requests
 (POST, PUT, PATCH, DELETE) require the `X-DefenseClaw-Client` header and
 `Content-Type: application/json` (CSRF protection).
 
@@ -20,6 +20,7 @@ Source: `internal/gateway/api.go`, `internal/gateway/inspect.go`
 | `/v1/guardrail/event` | POST | Receive verdict telemetry from guardrail proxy | Optional HTTP path; built-in proxy logs via `recordTelemetry()` in `proxy.go` |
 | `/v1/guardrail/evaluate` | POST | OPA policy evaluation for guardrail verdicts | Optional HTTP path; built-in proxy uses in-process OPA in `guardrail.go` |
 | `/v1/guardrail/config` | GET/PATCH | Read/update guardrail mode at runtime | No production callers |
+| `/v1/c3/agent-tokenomics/summary` | GET | C3/BFF agent token economics from Splunk O11y SignalFlow | C3 native app or demo frontend |
 | `/enforce/block` | POST/DELETE | Add/remove block list entries | TS plugin `/block` command (`index.ts`, `enforcer.ts`, `client.ts`) |
 | `/enforce/allow` | POST | Add allow list entries | TS plugin `/allow` command (`index.ts`, `enforcer.ts`, `client.ts`) |
 | `/enforce/blocked` | GET | List all blocked entries | TS plugin `syncFromDaemon()` (`enforcer.ts`) |
@@ -29,7 +30,8 @@ Source: `internal/gateway/api.go`, `internal/gateway/inspect.go`
 | `/policy/evaluate/sandbox` | POST | OPA sandbox policy evaluation | No production callers |
 | `/policy/evaluate/audit` | POST | OPA audit retention policy evaluation | No production callers |
 | `/policy/evaluate/skill-actions` | POST | OPA skill-actions policy evaluation | No production callers |
-| `/policy/reload` | POST | Reload OPA policy engine from disk | No production callers |
+| `/policy/reload` | POST | Reload OPA policy engine from disk | Go CLI (`internal/cli/policy.go`) |
+| `/api/v1/network-egress` | GET/POST | Network egress policy management | Go CLI, TS plugin |
 | `/scan/result` | POST | Store scan result in audit log | TS plugin (`enforcer.ts`, `client.ts`) |
 | `/v1/skill/scan` | POST | Run skill scanner on a local path | Python CLI (`gateway.py`, `cmd_skill.py`) |
 | `/v1/mcp/scan` | POST | Run MCP scanner on a local path | No production callers |
@@ -52,6 +54,7 @@ Source: `internal/gateway/api.go`, `internal/gateway/inspect.go`
 - [Health & Status](#health--status)
 - [Tool Inspection](#tool-inspection)
 - [Guardrail](#guardrail)
+- [C3 Tokenomics](#c3-tokenomics)
 - [Enforcement (Block/Allow)](#enforcement-blockallow)
 - [Admission Policy](#admission-policy)
 - [Policy Domains (OPA)](#policy-domains-opa)
@@ -183,6 +186,23 @@ OpenClaw agent invokes a tool
 In **observe** mode the plugin logs the verdict but never cancels the
 tool call. In **action** mode the plugin calls `event.cancel()` when
 `action` is `"block"`.
+
+#### PII Redaction & `X-DefenseClaw-Reveal-PII`
+
+By default the response body redacts PII / secret material from every
+`detailed_findings[].evidence` field (masked to a shape-preserving
+placeholder such as `<redacted-api-key hash=a1b2...>`), so operator
+dashboards and debug traces can safely store `/inspect` responses.
+
+For interactive debugging where the caller needs the raw matched bytes,
+send `X-DefenseClaw-Reveal-PII: 1`. The handler audit-logs an
+`inspect-reveal` event with the caller identity and only then returns
+the unmasked evidence. The header is strict: any value other than the
+literal string `"1"` is ignored and evidence stays redacted.
+
+The reveal flag is scoped to the HTTP response only. Persistent sinks
+(SQLite audit, webhooks, OpenTelemetry logs, Splunk HEC) always use the
+redacted copy regardless of the header.
 
 Source: `internal/gateway/inspect.go`
 
@@ -321,6 +341,57 @@ toggling between observe and action mode.
   "scanner_mode": "both"
 }
 ```
+
+---
+
+## C3 Tokenomics
+
+### GET /v1/c3/agent-tokenomics/summary
+
+Returns a C3/BFF JSON payload for agent-level token economics. The endpoint
+queries Splunk Observability SignalFlow for existing
+`gen_ai.client.token.usage` telemetry and derives cost from model pricing. Live
+O11y queries use the existing DefenseClaw OTel credential path:
+`otel.headers.X-SF-Token` with `${SPLUNK_ACCESS_TOKEN}` expansion.
+
+**Query parameters:**
+
+| Parameter | Example | Description |
+|-----------|---------|-------------|
+| `start` | `2026-05-01T00:00:00Z` | RFC3339 or Unix milliseconds |
+| `end` | `2026-05-09T00:00:00Z` | RFC3339 or Unix milliseconds |
+| `window` | `-8d` | Relative window ending at `end` or now |
+| `resolution` | `1m` | SignalFlow resolution |
+| `environment` | `production` | Filter `deployment.environment` |
+| `agent` | `incident-agent` | Filter `gen_ai.agent.name` |
+| `service` | `defenseclaw` | Filter `service.name` |
+| `realm` | `us1` | Override the Splunk O11y realm for this request |
+
+**Response excerpt:**
+
+```json
+{
+  "schema_version": "c3.agent_tokenomics.v1",
+  "source": "splunk_o11y_signalflow",
+  "summary": {
+    "total_tokens": 16600000,
+    "input_tokens": 16500000,
+    "output_tokens": 72000,
+    "active_agents": 2,
+    "cost": {
+      "total": 144.2,
+      "input": 140,
+      "output": 4.14,
+      "currency": "USD",
+      "estimated": true,
+      "pricing_status": "priced"
+    }
+  },
+  "top_agents": []
+}
+```
+
+Configuration details are in [C3_TOKENOMICS.md](C3_TOKENOMICS.md).
 
 ---
 

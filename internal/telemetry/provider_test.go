@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -30,6 +32,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/defenseclaw/defenseclaw/internal/config"
+	"github.com/defenseclaw/defenseclaw/internal/gatewaylog"
+	"github.com/defenseclaw/defenseclaw/internal/redaction"
 	"github.com/defenseclaw/defenseclaw/internal/scanner"
 )
 
@@ -111,12 +115,196 @@ func TestDisabledProvider_EmitRuntimeAlert_NoPanic(t *testing.T) {
 func TestDisabledProvider_StartToolSpan_NoPanic(t *testing.T) {
 	p, _ := NewProvider(context.Background(), disabledCfg(), "test")
 	ctx, span := p.StartToolSpan(context.Background(), "shell", "running",
-		json.RawMessage(`{"cmd":"ls"}`), false, "", "builtin", "")
+		json.RawMessage(`{"cmd":"ls"}`), false, "", "builtin", "",
+		ToolSpanContext{})
 	if span != nil {
 		t.Error("span should be nil when disabled")
 	}
 	if ctx == nil {
 		t.Error("context should not be nil")
+	}
+}
+
+func TestStartToolSpan_RawArgsOnlyWhenRedactionDisabled(t *testing.T) {
+	redaction.SetDisableAll(false)
+	t.Cleanup(func() { redaction.SetDisableAll(false) })
+
+	p, exp := newTracingProvider(t)
+	_, span := p.StartToolSpan(context.Background(), "shell", "running",
+		json.RawMessage(`{"secret":"abc123"}`), false, "", "builtin", "",
+		ToolSpanContext{})
+	p.EndToolSpan(span, 0, 0, time.Now(), "shell", "builtin")
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	if _, ok := attrByKey(spans[0].Attributes, "defenseclaw.tool.args"); ok {
+		t.Fatal("raw tool args were exported while redaction was enabled")
+	}
+
+	redaction.SetDisableAll(true)
+	p, exp = newTracingProvider(t)
+	_, span = p.StartToolSpan(context.Background(), "shell", "running",
+		json.RawMessage(`{"secret":"abc123"}`), false, "", "builtin", "",
+		ToolSpanContext{})
+	p.EndToolSpan(span, 0, 0, time.Now(), "shell", "builtin")
+	spans = exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d raw-mode spans, want 1", len(spans))
+	}
+	if got, ok := attrByKey(spans[0].Attributes, "defenseclaw.tool.args"); !ok || got.AsString() != `{"secret":"abc123"}` {
+		t.Fatalf("raw tool args attr = %q ok=%v, want exact JSON", got.AsString(), ok)
+	}
+}
+
+func TestStartToolSpan_EmitsSessionToolPolicyCorrelation(t *testing.T) {
+	p, exp := newTracingProvider(t)
+	attachTraceTestResourceContext(t, p)
+	_, span := p.StartToolSpan(context.Background(), "shell", "running",
+		json.RawMessage(`{"cmd":"rg -n observed_agent_session ."}`), false, "", "builtin", "",
+		ToolSpanContext{
+			ToolID:         "tool-123",
+			SessionID:      "session-123",
+			RunID:          "run-123",
+			DestinationApp: "builtin",
+			PolicyID:       "policy-allow-shell",
+			AgentName:      "codex",
+			AgentID:        "openai_codex",
+		})
+	p.EndToolSpan(span, 0, 0, time.Now(), "shell", "builtin")
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+
+	for key, want := range map[string]string{
+		"gen_ai.tool.call.id":         "tool-123",
+		"gen_ai.conversation.id":      "session-123",
+		"defenseclaw.run.id":          "run-123",
+		"defenseclaw.destination.app": "builtin",
+		"defenseclaw.policy.id":       "policy-allow-shell",
+		"gen_ai.agent.name":           "codex",
+		"gen_ai.agent.id":             "openai_codex",
+		"gen_ai.operation.name":       "execute_tool",
+		"gen_ai.tool.name":            "shell",
+	} {
+		got, ok := attrByKey(spans[0].Attributes, key)
+		if !ok || got.AsString() != want {
+			t.Fatalf("%s = %q ok=%v, want %q", key, got.AsString(), ok, want)
+		}
+	}
+	assertMirroredResourceJoinKeys(t, spans[0].Attributes)
+}
+
+func TestStartAgentSpan_MirrorsResourceJoinKeysOntoSpan(t *testing.T) {
+	p, exp := newTracingProvider(t)
+	attachTraceTestResourceContext(t, p)
+
+	_, span := p.StartAgentSpan(context.Background(), "session-123", "codex", "codex", "openai_codex", "openai")
+	p.EndAgentSpan(span, "")
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+
+	assertMirroredResourceJoinKeys(t, spans[0].Attributes)
+	if got, ok := attrByKey(spans[0].Attributes, "gen_ai.agent.type"); !ok || got.AsString() != "codex" {
+		t.Fatalf("gen_ai.agent.type=%q ok=%v want codex", got.AsString(), ok)
+	}
+}
+
+func TestStartLLMSpan_MirrorsResourceJoinKeysOntoSpan(t *testing.T) {
+	p, exp := newTracingProvider(t)
+	attachTraceTestResourceContext(t, p)
+
+	_, span := p.StartLLMSpan(context.Background(), "openai", "gpt-5.5", "openai", 2048, 0.1)
+	p.EndLLMSpan(span, "gpt-5.5", 100, 50, []string{"stop"}, 0, "", "", "openai", time.Now(), "codex", "codex", "openai_codex")
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+
+	assertMirroredResourceJoinKeys(t, spans[0].Attributes)
+}
+
+func TestStartApprovalSpan_RawCommandOnlyWhenRedactionDisabled(t *testing.T) {
+	redaction.SetDisableAll(false)
+	t.Cleanup(func() { redaction.SetDisableAll(false) })
+
+	p, exp := newTracingProvider(t)
+	_, span := p.StartApprovalSpan(context.Background(), "approval-1", "/usr/bin/curl",
+		[]string{"-H", "Authorization: Bearer secret"}, "/tmp/work",
+		ToolSpanContext{})
+	p.EndApprovalSpan(span, "approved", "ok", false, false)
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	for _, key := range []string{"defenseclaw.approval.command", "defenseclaw.approval.argv", "defenseclaw.approval.cwd"} {
+		if _, ok := attrByKey(spans[0].Attributes, key); ok {
+			t.Fatalf("%s exported while redaction was enabled", key)
+		}
+	}
+
+	redaction.SetDisableAll(true)
+	p, exp = newTracingProvider(t)
+	_, span = p.StartApprovalSpan(context.Background(), "approval-1", "/usr/bin/curl",
+		[]string{"-H", "Authorization: Bearer secret"}, "/tmp/work",
+		ToolSpanContext{})
+	p.EndApprovalSpan(span, "approved", "ok", false, false)
+	spans = exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d raw-mode spans, want 1", len(spans))
+	}
+	if got, ok := attrByKey(spans[0].Attributes, "defenseclaw.approval.command"); !ok || got.AsString() != "/usr/bin/curl" {
+		t.Fatalf("raw command attr = %q ok=%v, want /usr/bin/curl", got.AsString(), ok)
+	}
+	if got, ok := attrByKey(spans[0].Attributes, "defenseclaw.approval.argv"); !ok {
+		t.Fatal("raw argv attr missing in raw mode")
+	} else if argv := got.AsStringSlice(); len(argv) != 2 || argv[1] != "Authorization: Bearer secret" {
+		t.Fatalf("raw argv attr = %#v, want original argv", argv)
+	}
+	if got, ok := attrByKey(spans[0].Attributes, "defenseclaw.approval.cwd"); !ok || got.AsString() != "/tmp/work" {
+		t.Fatalf("raw cwd attr = %q ok=%v, want /tmp/work", got.AsString(), ok)
+	}
+}
+
+func TestStartAgentSpan_EmitsRunID(t *testing.T) {
+	gatewaylog.SetProcessRunID("run-agent-123")
+	t.Cleanup(func() { gatewaylog.SetProcessRunID("") })
+
+	p, exp := newTracingProvider(t)
+	_, span := p.StartAgentSpan(context.Background(), "session-123", "codex", "codex", "openai_codex", "openai")
+	p.EndAgentSpan(span, "")
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	got, ok := attrByKey(spans[0].Attributes, "defenseclaw.run.id")
+	if !ok || got.AsString() != "run-agent-123" {
+		t.Fatalf("defenseclaw.run.id=%q ok=%v want run-agent-123", got.AsString(), ok)
+	}
+}
+
+func TestStartLLMSpan_EmitsRunID(t *testing.T) {
+	gatewaylog.SetProcessRunID("run-llm-123")
+	t.Cleanup(func() { gatewaylog.SetProcessRunID("") })
+
+	p, exp := newTracingProvider(t)
+	_, span := p.StartLLMSpan(context.Background(), "openai", "gpt-5.5", "openai", 1024, 0.2)
+	p.EndLLMSpan(span, "gpt-5.5", 12, 34, []string{"stop"}, 0, "", "", "openai", time.Now(), "codex", "codex", "openai_codex")
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	got, ok := attrByKey(spans[0].Attributes, "defenseclaw.run.id")
+	if !ok || got.AsString() != "run-llm-123" {
+		t.Fatalf("defenseclaw.run.id=%q ok=%v want run-llm-123", got.AsString(), ok)
 	}
 }
 
@@ -128,8 +316,8 @@ func TestDisabledProvider_Metrics_NoPanic(t *testing.T) {
 	p.RecordToolDuration(ctx, "shell", "builtin", 50)
 	p.RecordToolError(ctx, "shell", 1)
 	p.RecordApproval(ctx, "approved", true, false)
-	p.RecordLLMTokens(ctx, "chat", "openai", "gpt-4", "", 100, 200)
-	p.RecordLLMDuration(ctx, "chat", "openai", "gpt-4", "", 0.5)
+	p.RecordLLMTokens(ctx, "chat", "openai", "gpt-4", "", "", 100, 200)
+	p.RecordLLMDuration(ctx, "chat", "openai", "gpt-4", "", "", 0.5)
 	p.RecordAlert(ctx, "dangerous-command", "HIGH", "local-pattern")
 	p.RecordGuardrailEvaluation(ctx, "ai-defense", "block")
 	p.RecordGuardrailLatency(ctx, "ai-defense", 100)
@@ -139,8 +327,8 @@ func TestExpandHeaders(t *testing.T) {
 	t.Setenv("TEST_TOKEN", "abc123")
 
 	headers := map[string]string{
-		"X-SF-TOKEN":  "${TEST_TOKEN}",
-		"X-Static":    "static-value",
+		"X-SF-TOKEN": "${TEST_TOKEN}",
+		"X-Static":   "static-value",
 	}
 
 	expanded := expandHeaders(headers)
@@ -162,41 +350,114 @@ func TestExpandHeaders_MissingEnv(t *testing.T) {
 	}
 }
 
-func TestExpandHeaders_SplunkTokenAutoInject(t *testing.T) {
-	t.Setenv("SPLUNK_ACCESS_TOKEN", "splunk-secret-123")
-	headers := map[string]string{}
-	expanded := expandHeaders(headers)
-	if expanded["X-SF-Token"] != "splunk-secret-123" {
-		t.Errorf("expected auto-injected X-SF-Token, got %q", expanded["X-SF-Token"])
+// TestExpandHeaders_NoAutoInjection enforces the post-decoupling
+// contract: expandHeaders is vendor-neutral. Legacy builds auto-injected
+// X-SF-Token from SPLUNK_ACCESS_TOKEN; that coupling was removed so the
+// telemetry stack is a plain OTLP client. Operators who need a Splunk
+// token now put it in cfg.OTel.Headers or OTEL_EXPORTER_OTLP_HEADERS.
+func TestExpandHeaders_NoAutoInjection(t *testing.T) {
+	t.Setenv("SPLUNK_ACCESS_TOKEN", "should-be-ignored")
+	expanded := expandHeaders(map[string]string{})
+	if _, ok := expanded["X-SF-Token"]; ok {
+		t.Fatalf("expandHeaders must not auto-inject Splunk token, got %v", expanded)
+	}
+	if len(expanded) != 0 {
+		t.Fatalf("expandHeaders should return empty map for empty input, got %v", expanded)
 	}
 }
 
-func TestExpandHeaders_SplunkTokenNoOverride(t *testing.T) {
-	t.Setenv("SPLUNK_ACCESS_TOKEN", "from-env")
-	headers := map[string]string{
-		"X-SF-Token": "explicit-value",
-	}
-	expanded := expandHeaders(headers)
-	if expanded["X-SF-Token"] != "explicit-value" {
-		t.Errorf("explicit header should not be overridden, got %q", expanded["X-SF-Token"])
+func TestResolveSplunkAccessTokenUsesConfiguredOTelHeader(t *testing.T) {
+	t.Setenv("TEST_TOKEN", "abc123")
+	got := ResolveSplunkAccessToken(map[string]string{
+		"X-SF-Token": "${TEST_TOKEN}",
+	})
+	if got != "abc123" {
+		t.Fatalf("ResolveSplunkAccessToken() = %q, want abc123", got)
 	}
 }
 
-func TestExpandHeaders_NoSplunkToken(t *testing.T) {
-	t.Setenv("SPLUNK_ACCESS_TOKEN", "")
-	headers := map[string]string{}
-	expanded := expandHeaders(headers)
-	if _, ok := expanded["X-SF-Token"]; ok && expanded["X-SF-Token"] != "" {
-		t.Errorf("should not inject empty token, got %q", expanded["X-SF-Token"])
+func TestResolveSplunkAccessTokenNoAutoInjection(t *testing.T) {
+	t.Setenv("SPLUNK_ACCESS_TOKEN", "should-be-ignored")
+	if got := ResolveSplunkAccessToken(map[string]string{}); got != "" {
+		t.Fatalf("ResolveSplunkAccessToken() = %q, want empty", got)
+	}
+}
+
+func TestNewProvider_StandardOTLPEnvHTTPLogs(t *testing.T) {
+	type requestInfo struct {
+		path   string
+		header string
+	}
+	reqC := make(chan requestInfo, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqC <- requestInfo{
+			path:   r.URL.Path,
+			header: r.Header.Get("X-Test"),
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-test=env-header")
+
+	cfg := disabledCfg()
+	cfg.OTel = config.OTelConfig{
+		Enabled: true,
+		Logs: config.OTelLogsConfig{
+			Enabled: true,
+		},
+		Traces: config.OTelTracesConfig{
+			Enabled: false,
+		},
+		Metrics: config.OTelMetricsConfig{
+			Enabled: false,
+		},
+		Batch: config.OTelBatchConfig{
+			MaxExportBatchSize: 1,
+			ScheduledDelayMs:   10,
+			MaxQueueSize:       8,
+		},
+	}
+
+	p, err := NewProvider(context.Background(), cfg, "test")
+	if err != nil {
+		t.Fatalf("NewProvider err=%v", err)
+	}
+
+	p.EmitGatewayEvent(gatewaylog.Event{
+		Timestamp: time.Now().UTC(),
+		EventType: gatewaylog.EventDiagnostic,
+		Severity:  gatewaylog.SeverityInfo,
+		Diagnostic: &gatewaylog.DiagnosticPayload{
+			Component: "telemetry-test",
+			Message:   "env-path",
+		},
+	})
+	if err := p.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown err=%v", err)
+	}
+
+	select {
+	case got := <-reqC:
+		if got.path != "/v1/logs" {
+			t.Fatalf("request path=%q want /v1/logs", got.path)
+		}
+		if got.header != "env-header" {
+			t.Fatalf("X-Test header=%q want env-header", got.header)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OTLP logs request")
 	}
 }
 
 func TestResolveValue(t *testing.T) {
 	tests := []struct {
-		name    string
-		signal  string
-		global  string
-		want    string
+		name   string
+		signal string
+		global string
+		want   string
 	}{
 		{"signal set", "signal-endpoint", "global-endpoint", "signal-endpoint"},
 		{"signal empty", "", "global-endpoint", "global-endpoint"},
@@ -283,9 +544,9 @@ func TestBuildSampler(t *testing.T) {
 
 func TestActionMapping(t *testing.T) {
 	tests := []struct {
-		action         string
-		wantLifecycle  string
-		wantActor      string
+		action        string
+		wantLifecycle string
+		wantActor     string
 	}{
 		{"install-detected", "install", "watcher"},
 		{"install-rejected", "block", "watcher"},
@@ -340,7 +601,7 @@ func TestNonLifecycleActionsExcluded(t *testing.T) {
 
 func TestSeverityMapping(t *testing.T) {
 	tests := []struct {
-		input   string
+		input    string
 		wantText string
 		wantNum  int
 	}{
@@ -605,10 +866,10 @@ func TestAlertSeverityToOTel(t *testing.T) {
 
 func TestResolveServiceName(t *testing.T) {
 	tests := []struct {
-		name    string
-		envVal  string
-		attrs   map[string]string
-		want    string
+		name   string
+		envVal string
+		attrs  map[string]string
+		want   string
 	}{
 		{
 			"env var takes priority",
@@ -742,6 +1003,34 @@ func TestBuildResource_DefaultServiceName(t *testing.T) {
 	t.Error("service.name attribute not found")
 }
 
+func TestBuildResource_AgentWatchContextAttributes(t *testing.T) {
+	cfg := disabledCfg()
+	cfg.TenantID = "tenant-a"
+	cfg.WorkspaceID = "workspace-1"
+	cfg.DeploymentMode = "unmanaged_byod"
+	cfg.DiscoverySource = "registry"
+
+	res := buildResource(cfg, "1.0.0")
+	got := map[string]string{}
+	iter := res.Iter()
+	for iter.Next() {
+		kv := iter.Attribute()
+		got[string(kv.Key)] = kv.Value.AsString()
+	}
+
+	for key, want := range map[string]string{
+		"tenant.id":              "tenant-a",
+		"workspace.id":           "workspace-1",
+		"deployment.environment": "test",
+		"deployment.mode":        "unmanaged_byod",
+		"discovery.source":       "registry",
+	} {
+		if got[key] != want {
+			t.Errorf("%s=%q, want %q", key, got[key], want)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // OTel metric verification tests — ensure guardrail metrics are actually
 // recorded with the correct instruments and attribute values.
@@ -768,6 +1057,7 @@ func TestRecordGuardrailEvaluation_EmitsMetric(t *testing.T) {
 	found := findCounter(rm, "defenseclaw.guardrail.evaluations")
 	if found == nil {
 		t.Fatal("metric defenseclaw.guardrail.evaluations not found")
+		return
 	}
 
 	sum, ok := found.Data.(metricdata.Sum[int64])
@@ -806,6 +1096,7 @@ func TestRecordGuardrailLatency_EmitsMetric(t *testing.T) {
 	found := findHistogram(rm, "defenseclaw.guardrail.latency")
 	if found == nil {
 		t.Fatal("metric defenseclaw.guardrail.latency not found")
+		return
 	}
 
 	hist, ok := found.Data.(metricdata.Histogram[float64])
@@ -840,8 +1131,8 @@ func TestRecordLLMTokens_EmitsMetric(t *testing.T) {
 	defer p.Shutdown(context.Background())
 
 	ctx := context.Background()
-	p.RecordLLMTokens(ctx, "chat", "openai", "gpt-4", "test-agent", 150, 75)
-	p.RecordLLMTokens(ctx, "chat", "openai", "gpt-4", "test-agent", 200, 0) // no completion tokens
+	p.RecordLLMTokens(ctx, "chat", "openai", "gpt-4", "test-agent", "agent-id-1", 150, 75)
+	p.RecordLLMTokens(ctx, "chat", "openai", "gpt-4", "test-agent", "agent-id-1", 200, 0) // no completion tokens
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(ctx, &rm); err != nil {
@@ -851,6 +1142,7 @@ func TestRecordLLMTokens_EmitsMetric(t *testing.T) {
 	found := findHistogram(rm, "gen_ai.client.token.usage")
 	if found == nil {
 		t.Fatal("metric gen_ai.client.token.usage not found")
+		return
 	}
 
 	hist, ok := found.Data.(metricdata.Histogram[float64])
@@ -883,6 +1175,14 @@ func TestRecordLLMTokens_EmitsMetric(t *testing.T) {
 		hasAgentName := hasAttribute(dp.Attributes, "gen_ai.agent.name", "test-agent")
 		if !hasAgentName {
 			t.Error("histogram data point missing attribute gen_ai.agent.name=test-agent")
+		}
+		// v7 cardinality-safe identity: gen_ai.agent.id is bounded
+		// per deployment (one per configured agent) and gives o11y a
+		// stable join key that survives renames. Pin its presence so
+		// a regression in EndLLMSpan threading doesn't silently drop it.
+		hasAgentID := hasAttribute(dp.Attributes, "gen_ai.agent.id", "agent-id-1")
+		if !hasAgentID {
+			t.Error("histogram data point missing attribute gen_ai.agent.id=agent-id-1")
 		}
 	}
 }
@@ -958,6 +1258,7 @@ func TestRecordPolicyEvaluation_EmitsMetric(t *testing.T) {
 	found := findCounter(rm, "defenseclaw.policy.evaluations")
 	if found == nil {
 		t.Fatal("metric defenseclaw.policy.evaluations not found")
+		return
 	}
 
 	sum, ok := found.Data.(metricdata.Sum[int64])
@@ -1001,6 +1302,7 @@ func TestRecordPolicyLatency_EmitsMetric(t *testing.T) {
 	found := findHistogram(rm, "defenseclaw.policy.latency")
 	if found == nil {
 		t.Fatal("metric defenseclaw.policy.latency not found")
+		return
 	}
 
 	hist, ok := found.Data.(metricdata.Histogram[float64])
@@ -1042,6 +1344,7 @@ func TestRecordPolicyReload_EmitsMetric(t *testing.T) {
 	found := findCounter(rm, "defenseclaw.policy.reloads")
 	if found == nil {
 		t.Fatal("metric defenseclaw.policy.reloads not found")
+		return
 	}
 
 	sum, ok := found.Data.(metricdata.Sum[int64])
@@ -1117,6 +1420,7 @@ func TestStartEndPolicySpan_RecordsAttributes(t *testing.T) {
 	evalMetric := findCounter(rm, "defenseclaw.policy.evaluations")
 	if evalMetric == nil {
 		t.Fatal("EndPolicySpan should also record policy.evaluations metric")
+		return
 	}
 }
 
@@ -1184,6 +1488,7 @@ func TestEndPolicySpan_NilSpan_StillRecordsMetrics(t *testing.T) {
 	evalMetric := findCounter(rm, "defenseclaw.policy.evaluations")
 	if evalMetric == nil {
 		t.Fatal("EndPolicySpan(nil) should still record policy.evaluations metric")
+		return
 	}
 }
 
