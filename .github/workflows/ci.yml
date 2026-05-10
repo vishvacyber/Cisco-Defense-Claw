@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v8.1.0
+      - uses: astral-sh/setup-uv@v7
       - run: uv sync
       - run: make py-lint
       - run: make cli-test-cov
@@ -114,7 +114,7 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: extensions/defenseclaw/package-lock.json
-      - uses: astral-sh/setup-uv@v8.1.0
+      - uses: astral-sh/setup-uv@v7
       - run: make plugin
       - run: make dev-pycli
       - run: make connector-matrix-test
@@ -124,7 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v8.1.0
+      - uses: astral-sh/setup-uv@v7
       - run: uv sync
       - run: uv pip install pip pip-audit
       # TODO: Remove --ignore-vuln CVE-2026-4539 once pygments >= 2.19.3 is released
@@ -196,7 +196,7 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: extensions/defenseclaw/package-lock.json
-      - uses: astral-sh/setup-uv@v8.1.0
+      - uses: astral-sh/setup-uv@v7
       - run: make plugin
       - run: make dev-pycli
       - run: make check
@@ -214,7 +214,7 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: extensions/defenseclaw/package-lock.json
-      - uses: astral-sh/setup-uv@v8.1.0
+      - uses: astral-sh/setup-uv@v7
       - run: make plugin
       # dev-pycli installs the [dev] group (pytest, jsonschema, ruff)
       # which `make test → cli-test` indirectly needs at import time:
