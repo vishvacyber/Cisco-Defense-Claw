@@ -203,7 +203,7 @@ jobs:
       # assets at the end of the job, because Immutable Releases rejects
       # post-create asset uploads.
       - name: Build artifacts with GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2"
           args: release --clean
